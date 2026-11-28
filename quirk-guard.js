@@ -17,6 +17,10 @@
 //             "tool call delta is missing id or name") is dropped and the model steered.
 //   repeat    The 3rd identical tool call with identical results is blocked with a note; later ones with a
 //             final note.
+//   budget    A thinking budget for agent turns (tools offered): a step whose reasoning plus visible text passes
+//             budget_chars with no tool call yet is cut, and the model steered to take the next step from the
+//             thinking it has (kept in the history). Visible text counts too, so a leak the leak rule misses is
+//             still caught. Off for chat-style turns, where long thinking that converges is normal.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -27,7 +31,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.1.1";
+const VERSION = "0.2.0";
 const ZW = "​";
 const END = "</think>";
 
@@ -55,7 +59,7 @@ const DEFAULTS = {
   // first match on the model id wins (case-insensitive regex)
   models: [
     { match: "deepseek", features: ["log"] },  // DeepSeek V4.1: its quirks are handled server-side in our setup
-    { match: "^glm-", family: "glm", features: ALL },
+    { match: "^glm-", family: "glm", features: [...ALL, "budget"] },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: ".", features: ["repeat", "log"] },
   ],
@@ -63,6 +67,10 @@ const DEFAULTS = {
   skip_agents: ["^magic-context"],  // never steered (hidden helper agents)
   leak_cap_chars: 32000,   // GLM's p99 reasoning part in our agent runs; a runaway leak reached 105K
   hold_max_chars: 400,     // an undecided answer start is released as answer after this
+  // thinking budget per agent step (reasoning + visible text before a tool call): in 399 recorded GLM-5.3-Flash agent
+  // turns the longest one that still ended in a tool call or an answer had 49,869 reasoning characters (visible text
+  // before a call is ~100 chars, final answers 2-5K); the runaways produced nothing (66K-137K)
+  budget_chars: 64000,
   empty_max_steers: 2,
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
@@ -82,6 +90,12 @@ const DEFAULTS = {
     runaway: "Note from the serving layer: your thinking ended early because you wrote a literal closing think " +
       "tag, and you went on thinking in your visible reply. Stop thinking now: make the tool call you need, or " +
       "give your answer.",
+    budget: "Note from the serving layer: your last step ran past the budget ({chars} characters of thinking " +
+      "and text) without a tool call, so it was stopped. Your thinking so far is kept above. Do not " +
+      "start the analysis over: take the next concrete step now. Make one tool call, or give your answer. Keep the " +
+      "thinking for it short.",
+    budget_again: "Note from the serving layer: your thinking ran past the budget again. Make one tool call now, " +
+      "with little or no further thinking, or give your answer from what you have and say what is still unresolved.",
     malformed: "Note from the serving layer: your last tool call was malformed (it had no tool name) and was " +
       "dropped. Make the call again, using the tool-call format, or give your answer.",
     repeat_note: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
@@ -130,8 +144,16 @@ const isUpper = (c) => c !== c.toLowerCase() && c === c.toUpperCase();
 const isSpace = (c) => /\s/.test(c);
 
 /** Whether `text`, the first answer text after a reasoning/answer split, continues a thought that a literal
- * </think> broke off: true / false / null (not enough text yet). Rule v4, calibrated on 1,410 hand-labelled
- * transitions from real agent runs: 45/45 leaks (GLM 11, Qwen 34), 1 harmless false positive. */
+ * </think> broke off: true / false / null (not enough text yet). Rule v7, hand-labelled on 1,767 transitions from
+ * real agent runs: 81/82 leaks (GLM 12/12, Qwen 69/70) and 2 harmless false positives. Held out, its predecessor v4
+ * caught 31/37 new leaks. The idea: after a sentence that broke off, a fresh answer starts with an uppercase or
+ * caseless letter, a digit, Markdown structure or a pictograph; a continuation starts with a lowercase letter, a
+ * closing delimiter or emphasis mark, a dash, a math symbol, sentence punctuation or a backslash. */
+const SENT_END = ".!?。！？";
+const CONT_PO = ".:;,?!…·，、：；？！。";
+const MD_START = /^(?:-\s|>\s|---|\|)/;
+const CLOSE_EMPH = /^(?:\*\*|__)(?:\s|[.,;:!?)\]|]|$)/;
+const CLOSE_RUN = /^[`"'][.,;:!?)\]|`"']*(?:\s|$)/;
 function leakRule(reasoning, text) {
   if (!text.trim() || PARTIAL_TAG.test(text)) return null;
   const h = text.replace(LEAD_TAG, "");  // Qwen writes its usual §N§ right after the stray </think>
@@ -139,15 +161,20 @@ function leakRule(reasoning, text) {
   if ("`\"'".includes(h[0]) && h.length < 3 && !h.startsWith("```")) return null;
   const r = reasoning.trimEnd(), last = r.slice(-1);
   const fenceOpen = (reasoning.split("```").length - 1) % 2 === 1;  // the split came inside a code block
-  const mid = !(last && ".!?".includes(last)) || r.endsWith("..") || r.endsWith("…") || fenceOpen;
+  const mid = (last !== "" && !SENT_END.includes(last)) || r.endsWith("..") || r.endsWith("…") || fenceOpen;
   if (h.startsWith(END)) return true;
-  const c = h[0];
+  const c = String.fromCodePoint(h.codePointAt(0));
   if ("`\"'".includes(c)) {
     if (h.startsWith("```")) return fenceOpen;  // a fence closes the reasoning's open block, or starts a fresh answer
-    return /^[`"'][.,;:!?)\]|]*(\s|$)/.test(h);  // closing: then punctuation (if any), then space or the end
+    return CLOSE_RUN.test(h);  // closing: then punctuation, brackets or quotes (if any), then space or the end
   }
   if (")];,".includes(c)) return true;
-  return (isLower(c) || ".:=(?!<—–".includes(c)) && mid;
+  if (!mid) return false;
+  if (CLOSE_EMPH.test(h)) return true;
+  if (/\p{L}/u.test(c)) return /\p{Ll}/u.test(c);
+  if (/\p{N}/u.test(c) || MD_START.test(h)) return false;
+  if (/[\p{Pe}\p{Pf}\p{Pd}\p{Sm}]/u.test(c) && !"|~".includes(c)) return true;
+  return CONT_PO.includes(c) || "(\\".includes(c);
 }
 
 /** Inside leaked thinking, whether a literal </think> is the model's own close (true), another quote (false)
@@ -170,12 +197,12 @@ const blank = (s) => !s.replace(/§\d+[a-z]?§/g, "").trim();
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, budget: 0, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
     this.rfield = "reasoning_content"; this.tpl = null;
-    this.finish = null; this.cut = false; this.done = false;
+    this.finish = null; this.cut = false; this.cutReason = null; this.done = false;
     this.events = [];
   }
   push(text) {
@@ -188,8 +215,10 @@ class StreamRepair {
       this._line(line, out);
     }
     if (this.cut) {
-      // the leaked thinking passed the cap: stop the upstream, steer, and finish the stream cleanly
-      out.push({ type: "cut" }, { type: "steer", reason: "runaway" }, this._chunk({}, "stop"), "data: [DONE]\n\n");
+      // leaked thinking passed the cap, or the thinking passed the budget: stop the upstream, steer, and finish
+      // the stream cleanly
+      out.push({ type: "cut" }, { type: "steer", reason: this.cutReason, chars: this.reasoning.length + this.content.length },
+               this._chunk({}, "stop"), "data: [DONE]\n\n");
       this.finish = "stop"; this.done = true; this.buf = "";
     }
     return out;
@@ -222,6 +251,10 @@ class StreamRepair {
     if (r) {
       this.reasoning += r;
       if (this.phase === "start") this.phase = "reasoning";
+      if (this._budgetCut()) {  // forward this reasoning, nothing after it
+        out.push(c === null && tc === null && fr === null ? line + "\n\n" : this._chunk({ [this.rfield]: r }));
+        return;
+      }
     }
     // 2. answer text
     const cOut = [];
@@ -230,6 +263,7 @@ class StreamRepair {
       else if (this.phase === "answer") { this.content += c; cOut.push(["c", c]); }
       else { changed = true; this._answer(c, cOut); }
     }
+    if (c && !this.cut) this._budgetCut();
     if (this.cut) {  // nothing after the cut point is forwarded
       if (r) out.push(this._chunk({ [this.rfield]: r }));
       for (const [k, x] of cOut) out.push(this._chunk(k === "c" ? { content: x } : { [this.rfield]: x }));
@@ -345,9 +379,18 @@ class StreamRepair {
     this.reasoning += s; this.routed += s;
     o.push(["r", s]);
     if (this.routed.length > this.o.cap && !this.cut) {
-      this.cut = true;
+      this.cut = true; this.cutReason = "runaway";
       this.events.push({ mode: "leak", action: "cut", chars: this.routed.length });
     }
+    this._budgetCut();
+  }
+  _budgetCut() {
+    if (this.cut || !this.o.budget || !this.o.hasTools || this.calls > 0) return false;
+    const used = this.reasoning.length + this.content.length;
+    if (used <= this.o.budget) return false;
+    this.cut = true; this.cutReason = "budget";
+    this.events.push({ mode: "budget", action: "cut", chars: used, reasoning_chars: this.reasoning.length, answer_chars: this.content.length });
+    return true;
   }
   _endLeak(o, why) {
     if (this.lpend) { const l = this.lpend; this.lpend = ""; this.reasoning += l; this.routed += l; o.push(["r", l]); }
@@ -485,13 +528,17 @@ const plugin = {
     };
     const repeat = new RepeatGuard(cfg.repeat_threshold, cfg.repeat_escalate_after);
 
-    const steer = async (sid, reason) => {
+    const steer = async (sid, reason, extra = {}) => {
       const s = S(sid);
       const rec = { type: "intervention", mode: "steer", reason, session: sid, model: s.model?.id ?? null, agent: s.agent ?? null };
       if (!can.synthetic) return log({ ...rec, action: "skipped", why: "session.synthetic unavailable" });
       if (skipAgent(s.agent)) return log({ ...rec, action: "skipped", why: "hidden agent" });
       if (s.steers >= cfg.max_steers_in_a_row) return log({ ...rec, action: "skipped", why: "max_steers_in_a_row" });
       let text = cfg.texts[reason];
+      if (reason === "budget") {
+        s.budgets = (s.budgets ?? 0) + 1;
+        text = (s.budgets > 1 ? cfg.texts.budget_again : cfg.texts.budget).replace("{chars}", String(extra.chars ?? cfg.budget_chars));
+      }
       if (reason === "empty") {
         s.empties++;
         if (s.empties > cfg.empty_max_steers) return log({ ...rec, action: "skipped", why: "empty_max_steers" });
@@ -545,7 +592,8 @@ const plugin = {
         const f = rule.features;
         if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
         const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"),
-                                      hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars });
+                                      hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
+                                      budget: f.has("budget") ? cfg.budget_chars : 0 });
         const reader = d.response.body.getReader(), dec = new TextDecoder(), enc = new TextEncoder();
         let finished = false, bypass = false;
         const t0 = Date.now();
@@ -554,15 +602,15 @@ const plugin = {
           for (const ev of sr.events) log({ type: "intervention", session: sid, model: d.model?.id ?? null, ...ev });
           log({ type: "turn", session: sid, model: d.model?.id ?? null, agent: s.agent ?? null, reasoning_chars: sr.reasoning.length,
                 answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
-                leak: sr.events.some((e) => e.mode === "leak"), wall_s: (Date.now() - t0) / 1000, bypass });
-          if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; }
+                leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass });
+          if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; }
         };
         const emit = async (items, ctrl) => {
           let n = 0;
           for (const it of items) {
             if (typeof it === "string") { if (it) { ctrl.enqueue(enc.encode(it)); n++; } }
             else if (it.type === "cut") { try { await reader.cancel(); } catch {} }
-            else if (it.type === "steer") await steer(sid, it.reason);
+            else if (it.type === "steer") await steer(sid, it.reason, it);
           }
           return n;
         };

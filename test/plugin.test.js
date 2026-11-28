@@ -133,3 +133,25 @@ test("http.response: a stream delivered one event at a time, with held text, doe
   const out = await Promise.race([d.response.text(), new Promise((_, rej) => setTimeout(() => rej(new Error("stalled")), 2000))]);
   assert.equal(parse(out).content, "§12§ Hello");
 });
+
+test("http.response: a budget cut steers with the budget note, then the firmer one; a productive turn resets it", async () => {
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200 }));
+  const { hooks, steers } = await host();
+  let body = "";
+  for (let i = 0; i < 30; i++) body += R("planning the whole change, part " + i + ". ");
+  const turn = async (b) => {
+    const d = { sessionID: "b1", kind: "primary", model: GLM, response: new Response(b) };
+    await hooks["s:http.response"](d);
+    return parse(await d.response.text());
+  };
+  const o = await turn(body + F("length"));
+  assert.equal(o.finish, "stop");
+  assert.equal(steers.length, 1);
+  assert.match(steers[0].text, /ran past the budget \(2\d\d characters of thinking and text\)/);
+  await turn(body + F("length"));
+  assert.match(steers[1].text, /past the budget again/);
+  await turn(R("short.") + C("Done.") + F("stop"));  // productive: counters reset
+  await turn(body + F("length"));
+  assert.match(steers[2].text, /ran past the budget \(/);
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
+});

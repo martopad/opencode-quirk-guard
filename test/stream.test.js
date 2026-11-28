@@ -124,3 +124,47 @@ test("recorded server streams keep their meaning", { skip: !(P0 && existsSync(P0
   }
   assert.ok(n >= 4);
 });
+
+test("budget: reasoning past the budget in an agent turn is cut and steered; the thinking so far is forwarded", () => {
+  const sr = SR({ budget: 300 });
+  let input = "";
+  for (let i = 0; i < 40; i++) input += R("thinking about the plan, step " + i + ". ");
+  input += C("never reached") + F("stop") + DONE;
+  const { text, actions } = run(sr, input);
+  const o = parse(text);
+  assert.deepEqual(actions.map((a) => a.type + (a.reason ? ":" + a.reason : "")), ["cut", "steer:budget"]);
+  assert.ok(actions[1].chars > 300 && actions[1].chars < 360);
+  assert.ok(o.reasoning.length > 300 && o.reasoning.length < 360 && o.reasoning.startsWith("thinking about the plan, step 0."));
+  assert.equal(o.content, "");
+  assert.equal(o.finish, "stop");
+  assert.ok(o.done);
+  assert.equal((text.match(/finish_reason":"stop"/g) ?? []).length, 1);
+  assert.equal(sr.cutReason, "budget");
+});
+
+test("budget: not without tools, not after an answer or a call started, not when off", () => {
+  let long = "";
+  for (let i = 0; i < 40; i++) long += R("more thinking, part " + i + ". ");
+  assert.deepEqual(run(SR({ budget: 300, hasTools: false }), long + F("stop")).actions, []);
+  assert.deepEqual(run(SR({ budget: 0 }), long + F("stop")).actions.map((a) => a.reason), ["empty"]);
+  assert.deepEqual(run(SR({ budget: 300 }), R("ok.") + C("Here is my answer.") + F("stop")).actions, []);
+  assert.deepEqual(run(SR({ budget: 300 }), R("ok.") + call(0, "c1", "read", "{}") + long + F("tool_calls")).actions, []);
+});
+
+test("budget: leaked thinking counts, and the leak cap fires first when it is smaller", () => {
+  let leak = R("the tag `") + C("` ends it, and");
+  for (let i = 0; i < 40; i++) leak += C(" the thought goes on " + i + ",");
+  const a = SR({ budget: 200, cap: 10000 });
+  assert.deepEqual(run(a, leak + F("stop")).actions.map((x) => x.reason).filter(Boolean), ["budget"]);
+  const b = SR({ budget: 100000, cap: 200 });
+  assert.deepEqual(run(b, leak + F("stop")).actions.map((x) => x.reason).filter(Boolean), ["runaway"]);
+});
+
+test("budget: visible text counts while no tool call has happened (a leak the rule missed)", () => {
+  let input = R("thinking.") + C("Here is a plan:");
+  for (let i = 0; i < 40; i++) input += C(" and then step " + i + " of the plan,");
+  const sr = SR({ budget: 300, leak: false });
+  const { actions } = run(sr, input + F("stop"));
+  assert.deepEqual(actions.map((a) => a.reason).filter(Boolean), ["budget"]);
+  assert.ok(sr.content.length + sr.reasoning.length > 300 && sr.content.length + sr.reasoning.length < 360);
+});
