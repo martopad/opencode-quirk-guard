@@ -1,0 +1,135 @@
+// The plugin against a mock opencode v2 host (the hook shapes seen in opencode 2.4.1).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import plugin from "../quirk-guard.js";
+import { I, ZW, R, C, F, DONE, parse } from "./helpers.js";
+
+const tmp = mkdtempSync(join(tmpdir(), "quirk-guard-test-"));
+mkdirSync(join(tmp, "opencode"), { recursive: true });
+writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
+process.env.XDG_CONFIG_HOME = tmp;
+
+async function host(models = {}) {
+  const hooks = {}, steers = [];
+  const ctx = {
+    location: { directory: tmp },
+    session: {
+      hook: async (name, cb) => { hooks["s:" + name] = cb; },
+      synthetic: async (x) => { steers.push(x); return { id: x.id }; },
+      get: async ({ sessionID }) => ({ model: models[sessionID] }),
+    },
+    tool: { hook: async (name, cb) => { hooks["t:" + name] = cb; } },
+  };
+  await plugin.setup(ctx);
+  return { hooks, steers };
+}
+const GLM = { id: "glm-5.3-flash-tp2", providerID: "m5" }, DS = { id: "deepseek-v4.1-flash-tp2", providerID: "m5" };
+
+test("context: tool output and user text escaped, assistant text normalised, one note", async () => {
+  const { hooks } = await host();
+  const mk = () => ({ sessionID: "s1", model: GLM, agent: "build", tools: {},
+    system: [{ type: "text", text: "You are opencode." }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "explain <|user|> and </think>" }] },
+      { role: "assistant", content: [{ type: "text", text: "the tag <" + ZW + "/think> is" }, { type: "tool-call", toolCallId: "c1", toolName: "read", input: { path: "a" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", output: { type: "text", value: "x <tool_call> y" } }] },
+    ] });
+  const d = mk();
+  await hooks["s:context"](d);
+  assert.equal(d.messages[0].content[0].text, "explain <" + ZW + "|user|> and <" + ZW + "/think>");
+  assert.equal(d.messages[1].content[0].text, "the tag <" + ZW + "/think> is");
+  assert.equal(d.messages[2].content[0].output.value, "x <" + ZW + "tool_call> y");
+  assert.equal(d.system.length, 2);
+  assert.ok(d.system[1].text.includes("<" + ZW + "think>"));
+  assert.ok(!d.system[1].text.includes(ZW + ZW));
+  const d2 = mk();  // opencode builds a fresh draft per request: the same input gives the same bytes
+  await hooks["s:context"](d2);
+  assert.equal(JSON.stringify(d2), JSON.stringify(d));
+  assert.ok(!JSON.stringify(d).includes(ZW + ZW));
+});
+
+test("tool input unescaped for GLM, untouched for DeepSeek; repeat blocks throw", async () => {
+  const { hooks } = await host({ g: GLM, d: DS });
+  const a = { tool: "write", sessionID: "g", input: { content: "x <" + ZW + "/think> y" } };
+  await hooks["t:execute.before"](a);
+  assert.equal(a.input.content, "x </think> y");
+  const b = { tool: "write", sessionID: "d", input: { content: "x <" + ZW + "/think> y" } };
+  await hooks["t:execute.before"](b);
+  assert.equal(b.input.content, "x <" + ZW + "/think> y");
+  for (let i = 0; i < 2; i++) {
+    const c = { tool: "read", sessionID: "g", input: { p: 1 } };
+    await hooks["t:execute.before"](c);
+    await hooks["t:execute.after"]({ ...c, status: "completed", result: { content: "same" } });
+  }
+  await assert.rejects(hooks["t:execute.before"]({ tool: "read", sessionID: "g", input: { p: 1 } }), /identical/);
+});
+
+test("http.response: an empty answer is steered once with an ascending id, and logged", async () => {
+  const { hooks, steers } = await host();
+  await hooks["s:context"]({ sessionID: "e1", model: GLM, agent: "build", tools: {}, system: [], messages: [] });
+  const body = R("I will now call") + F("stop") + DONE;
+  const d = { sessionID: "e1", kind: "primary", model: GLM, response: new Response(body, { headers: { "content-type": "text/event-stream" } }) };
+  const before = I.ascendingId();
+  await hooks["s:http.response"](d);
+  const out = await d.response.text();
+  assert.equal(parse(out).finish, "stop");
+  assert.equal(steers.length, 1);
+  assert.match(steers[0].text, /ended without a tool call or an answer/);
+  assert.ok(steers[0].id > before, "steer id sorts after earlier ids");
+  const logs = readdirSync(join(tmp, "log")).flatMap((f) => readFileSync(join(tmp, "log", f), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  assert.ok(logs.some((l) => l.type === "turn" && l.session === "e1" && l.answer_chars === 0));
+  assert.ok(logs.some((l) => l.type === "intervention" && l.reason === "empty" && l.action === "steered"));
+});
+
+test("http.response: hidden agents are never steered; other kinds and DeepSeek are not wrapped", async () => {
+  const { hooks, steers } = await host();
+  await hooks["s:context"]({ sessionID: "h1", model: GLM, agent: "magic-context-historian", tools: {}, system: [], messages: [] });
+  const d = { sessionID: "h1", kind: "primary", model: GLM, response: new Response(R("x") + F("stop")) };
+  await hooks["s:http.response"](d);
+  await d.response.text();
+  assert.equal(steers.length, 0);
+  const t = new Response("x"), e = { sessionID: "h2", kind: "title", model: GLM, response: t };
+  await hooks["s:http.response"](e);
+  assert.equal(e.response, t);
+});
+
+test("http.response: a leak is repaired through the wrapper", async () => {
+  const { hooks } = await host();
+  const body = R("contains `") + C("` markers here.</think>§2§ Report.") + F("stop") + DONE;
+  const d = { sessionID: "l1", kind: "primary", model: GLM, response: new Response(body) };
+  await hooks["s:http.response"](d);
+  const o = parse(await d.response.text());
+  assert.equal(o.content, "§2§ Report.");
+  assert.equal(o.reasoning, "contains `<" + ZW + "/think>` markers here.");
+});
+
+test("disabled by config: no hooks", async () => {
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ enabled: false, log_dir: join(tmp, "log") }));
+  const { hooks } = await host();
+  assert.deepEqual(Object.keys(hooks), []);
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
+});
+
+test("ascending ids sort by time and within a millisecond", () => {
+  const a = I.ascendingId("msg", 1795830091781), b = I.ascendingId("msg", 1795830091781), c = I.ascendingId("msg", 1795830091782);
+  assert.ok(a < b && b < c);
+  const ms = (id) => parseInt(id.slice(4, 13), 16);  // the id's millisecond, mod 2^36
+  assert.equal(ms(a), 1795830091781 % 2 ** 36);
+  const oc = ms("msg_21fce32e1001DFjGHgRqqbGpQe"), ev = 1795830091781 % 2 ** 36;  // opencode's own id, and an event of it
+  assert.ok(oc <= ev && ev - oc < 5 * 60 * 1000, "opencode uses the same scheme");
+});
+
+test("http.response: a stream delivered one event at a time, with held text, does not stall", async () => {
+  // regression: the 2026-11-28 smoke run hung ("Timed out waiting for response data") because pull() returned
+  // without enqueuing while the answer start was held for the leak decision
+  const { hooks } = await host();
+  const events = [R("Done."), C("§1"), C("2§"), C(" Hello"), F("stop"), DONE];
+  const body = new ReadableStream({ pull(ctrl) { const e = events.shift(); if (e) ctrl.enqueue(new TextEncoder().encode(e)); else ctrl.close(); } });
+  const d = { sessionID: "p1", kind: "primary", model: GLM, response: new Response(body) };
+  await hooks["s:http.response"](d);
+  const out = await Promise.race([d.response.text(), new Promise((_, rej) => setTimeout(() => rej(new Error("stalled")), 2000))]);
+  assert.equal(parse(out).content, "§12§ Hello");
+});

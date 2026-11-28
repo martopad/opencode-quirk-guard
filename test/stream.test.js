@@ -1,0 +1,126 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { I, ZW, R, C, F, DONE, chunk, run, parse } from "./helpers.js";
+
+const SR = (o = {}) => new I.StreamRepair(o);
+const call = (index, id, name, args) => chunk({ tool_calls: [{ index, ...(id ? { id, type: "function" } : {}), function: { ...(name ? { name } : {}), arguments: args } }] });
+
+test("a normal reasoning -> answer stream passes byte for byte", () => {
+  const input = R("Let me think.") + R(" Done.") + C("§3§ The answer") + C(" is 4.") + F("stop") + DONE;
+  for (const size of [0, 1, 7]) {
+    const { text, actions } = run(SR(), input, size);
+    assert.equal(text, input);
+    assert.deepEqual(actions, []);
+  }
+});
+
+test("a leak goes back to the reasoning until the model's own close", () => {
+  const input = R("For problem 4, be careful: the README contains `") + C("` markers — I must avoid") + C(" writing that tag.</th") +
+    C("ink>§76§ Review complete.") + C(" All good.") + F("stop") + DONE;
+  for (const size of [0, 1, 5]) {
+    const sr = SR(), o = parse(run(sr, input, size).text);
+    assert.equal(o.reasoning, "For problem 4, be careful: the README contains `<" + ZW + "/think>` markers — I must avoid writing that tag.");
+    assert.equal(o.content, "§76§ Review complete. All good.");
+    assert.equal(o.finish, "stop");
+    assert.equal(sr.events[0].closed, true);
+  }
+});
+
+test("a quoted </think> inside leaked thinking stays reasoning, escaped", () => {
+  const input = R("the docstring says `") + C("` is appended before `</think>` in a continuation") + C(", fine.\n</think>\n\nDone: it works.") + F("stop");
+  const o = parse(run(SR(), input).text);
+  assert.ok(o.reasoning.includes("before `<" + ZW + "/think>` in a continuation, fine.\n"));
+  assert.equal(o.content, "Done: it works.");
+});
+
+test("an unclosed leak at a stop is shown as the answer too (nothing hidden)", () => {
+  const input = R("the tag `") + C("` ends the thinking, so the model") + C(" keeps going here") + F("stop") + DONE;
+  const sr = SR(), o = parse(run(sr, input).text);
+  assert.ok(o.reasoning.endsWith("` ends the thinking, so the model keeps going here"));
+  assert.equal(o.content, "<" + ZW + "/think>` ends the thinking, so the model keeps going here");
+  assert.ok(sr.events[0].reshown > 0);
+});
+
+test("a leak that ends in a tool call stays reasoning; the call passes", () => {
+  const input = R("write `") + C("` into the file") + call(0, "call_1", "write", '{"path":"a"}') + F("tool_calls");
+  const o = parse(run(SR(), input).text);
+  assert.equal(o.content, "");
+  assert.ok(o.reasoning.endsWith("` into the file"));
+  assert.deepEqual(o.calls, [{ id: "call_1", name: "write", args: '{"path":"a"}' }]);
+  assert.equal(o.finish, "tool_calls");
+});
+
+test("a runaway leak is cut at the cap, steered, and finished cleanly", () => {
+  const sr = SR({ cap: 200 });
+  let input = R("the tag `") + C("` again, and");
+  for (let i = 0; i < 40; i++) input += C(" more thinking in the open,");
+  input += F("length") + DONE;
+  const { text, actions } = run(sr, input);
+  const o = parse(text);
+  assert.deepEqual(actions.map((a) => a.type + (a.reason ? ":" + a.reason : "")), ["cut", "steer:runaway"]);
+  assert.equal(o.finish, "stop");
+  assert.ok(o.done);
+  assert.ok(sr.routed.length > 200 && sr.routed.length < 260);
+  assert.equal((text.match(/finish_reason":"stop"/g) ?? []).length, 1);
+});
+
+test("an empty answer gets a steer before the finish; not without tools", () => {
+  for (const content of ["", "   ", "§12§ \n"]) {
+    const input = R("I should now call the edit tool with") + (content ? C(content) : "") + F("stop") + DONE;
+    const { items } = run(SR(), input);
+    const i = items.findIndex((x) => x.type === "steer");
+    assert.equal(items[i].reason, "empty");
+    assert.ok(items.slice(i + 1).some((x) => typeof x === "string" && x.includes('"finish_reason":"stop"')));
+    assert.deepEqual(run(SR({ hasTools: false }), input).actions, []);
+  }
+  assert.deepEqual(run(SR(), R("x.") + C("Answer.") + F("stop")).actions, []);
+  assert.deepEqual(run(SR(), R("x.") + call(0, "c", "read", "{}") + F("tool_calls")).actions, []);
+});
+
+test("tool-call deltas: a missing id is added, a missing name is dropped and steered", () => {
+  let o = parse(run(SR(), call(0, null, "read", '{"p":') + call(0, null, null, '1}') + F("tool_calls")).text);
+  assert.equal(o.calls.length, 1);
+  assert.match(o.calls[0].id, /^call_qg/);
+  assert.equal(o.calls[0].args, '{"p":1}');
+  const sr = SR(), r = run(sr, call(0, "x", null, "find /home -maxdepth 3") + F("tool_calls"));
+  o = parse(r.text);
+  assert.equal(o.calls.length, 0);
+  assert.equal(o.finish, "stop");
+  assert.deepEqual(r.actions, [{ type: "steer", reason: "malformed" }]);
+  o = parse(run(SR(), call(0, "a", "read", "{}") + call(1, "b", null, "junk") + F("tool_calls")).text);
+  assert.equal(o.calls.length, 1);
+  assert.equal(o.finish, "tool_calls");
+});
+
+test("an undecided start (a partial §N§ tag) is held, then released", () => {
+  const o = parse(run(SR(), R("Done.") + C("§1") + C("2§ Hello") + F("stop")).text);
+  assert.equal(o.content, "§12§ Hello");
+});
+
+test("features off: pass through", () => {
+  const input = R("the tag `") + C("` ends it") + F("stop");
+  assert.equal(run(SR({ leak: false, empty: false, toolcall: false }), input).text, input);
+});
+
+test("usage chunks and comments pass untouched", () => {
+  const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5}}\n\n';
+  const input = ": keepalive\n\n" + R("a.") + C("B") + F("stop") + usage + DONE;
+  assert.equal(run(SR(), input).text, input);
+});
+
+// Optional: real SSE streams recorded from the servers (folders of probe-sse-*.txt); point QUIRK_GUARD_STREAMS at them.
+const P0 = process.env.QUIRK_GUARD_STREAMS;
+test("recorded server streams keep their meaning", { skip: !(P0 && existsSync(P0)) && "set QUIRK_GUARD_STREAMS to run" }, () => {
+  let n = 0;
+  for (const d of readdirSync(P0)) for (const f of readdirSync(join(P0, d)).filter((x) => x.startsWith("probe-sse-"))) {
+    let raw = readFileSync(join(P0, d, f), "utf8");
+    raw = raw.slice(0, raw.lastIndexOf("\n\n") + 2);  // the probe caps a recording at 256 KB: whole events only
+    if (d.includes("reroute")) continue;
+    const a = parse(raw), b = parse(run(SR(), raw, 13).text);
+    assert.deepEqual({ ...b, order: null }, { ...a, order: null }, `${d}/${f}`);
+    n++;
+  }
+  assert.ok(n >= 4);
+});

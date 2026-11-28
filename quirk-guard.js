@@ -1,0 +1,644 @@
+// opencode-quirk-guard: harness-side workarounds for model quirks in opencode v2 (GLM-5.3-Flash, Qwen3.8).
+//
+// One plugin file for the global plugin directory (~/.config/opencode/plugins/). Per model (config "models"):
+//
+//   escape    Control strings (every markup-like added token of the model's tokenizer: <think>, </think>,
+//             <tool_call>, <|im_start|>, <|user|> ...) become control tokens when they appear as text. The
+//             session "context" hook shows them with U+200B after their first character, plus a system note;
+//             tool "execute.before" turns them back, so files and commands get the real characters. Reversible:
+//             an already escaped form gets one more U+200B, so files that contain it survive a round trip.
+//   leak      A literal </think> the model writes while quoting closes its reasoning, and the thought goes on in
+//             the answer. The "http.response" stream is rewritten: the leaked text goes back to the reasoning
+//             until the model's own close; if it never closes, it is shown as the answer too (nothing is
+//             hidden); past leak_cap_chars the stream is cut and the model steered.
+//   empty     A turn that ends with no text and no tool call (while tools were offered) ends `opencode run`.
+//             The model is steered to continue (at most empty_max_steers in a row).
+//   toolcall  A tool-call delta without an id gets one; one without a name (it crashes the turn:
+//             "tool call delta is missing id or name") is dropped and the model steered.
+//   repeat    The 3rd identical tool call with identical results is blocked with a note; later ones with a
+//             final note.
+//   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
+//
+// Every hook fails open: an internal error is logged and the original passes through. The only intended throw
+// is the repeat block. Config: ~/.config/opencode/quirk-guard.json (merged over DEFAULTS; "enabled": false
+// switches everything off).
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { randomBytes } from "node:crypto";
+
+const VERSION = "0.1.0";
+const ZW = "​";
+const END = "</think>";
+
+// generated with tools/gen_escape_list.py from each model's tokenizer.json (2026-11-28)
+const FAMILIES = {
+  glm: ["<|begin_of_transcription|>", "<|end_of_transcription|>", "<|begin_of_audio|>", "<|begin_of_image|>",
+    "<|begin_of_video|>", "</tool_response>", "<|begin_of_box|>", "<|end_of_audio|>", "<|end_of_image|>",
+    "<|end_of_video|>", "<tool_response>", "<|code_middle|>", "<|code_prefix|>", "<|code_suffix|>",
+    "<|observation|>", "<|end_of_box|>", "<|assistant|>", "<|endoftext|>", "</arg_value>", "</tool_call>",
+    "<arg_value>", "<tool_call>", "</arg_key>", "<|system|>", "<arg_key>", "<|image|>", "<|video|>", "/nothink",
+    "</think>", "<|user|>", "<think>", "[gMASK]", "[sMASK]", "[MASK]", "<eop>", "<sop>"],
+  qwen: ["<tts_text_bos_single>", "<|object_ref_start|>", "<|object_ref_end|>", "</tool_response>",
+    "<|vision_start|>", "<tool_response>", "<|audio_start|>", "<tts_text_bos>", "<tts_text_eod>", "<|fim_middle|>",
+    "<|fim_prefix|>", "<|fim_suffix|>", "<|quad_start|>", "<|vision_end|>", "<|vision_pad|>", "<|audio_end|>",
+    "<|audio_pad|>", "<|box_start|>", "<|endoftext|>", "<|image_pad|>", "<|repo_name|>", "<|video_pad|>",
+    "</tool_call>", "<|file_sep|>", "<|im_start|>", "<|quad_end|>", "<tool_call>", "<|box_end|>", "<|fim_pad|>",
+    "<|im_end|>", "<tts_pad>", "</think>", "<think>"],
+};
+const EXAMPLES = { glm: ["<think>", "</think>", "<tool_call>", "<|user|>"], qwen: ["<think>", "</think>", "<tool_call>", "<|im_start|>"] };
+const ALL = ["escape", "leak", "empty", "toolcall", "repeat", "log"];
+
+const DEFAULTS = {
+  enabled: true,
+  log_dir: null,  // default ~/.local/share/opencode-quirk-guard
+  // first match on the model id wins (case-insensitive regex)
+  models: [
+    { match: "deepseek", features: ["log"] },  // DeepSeek V4.1: its quirks are handled server-side in our setup
+    { match: "^glm-", family: "glm", features: ALL },
+    { match: "^qwen3", family: "qwen", features: ALL },
+    { match: ".", features: ["repeat", "log"] },
+  ],
+  families: {},            // overrides of FAMILIES, by name
+  skip_agents: ["^magic-context"],  // never steered (hidden helper agents)
+  leak_cap_chars: 32000,   // GLM's p99 reasoning part in our agent runs; a runaway leak reached 105K
+  hold_max_chars: 400,     // an undecided answer start is released as answer after this
+  empty_max_steers: 2,
+  max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
+  repeat_threshold: 3,
+  repeat_escalate_after: 2,
+  texts: {
+    sys_note: "[quirk-guard: control strings] Some strings are control tokens for you, for example {examples}. " +
+      "Wherever they occur as text (in files, tool output or messages), you are shown them with an invisible " +
+      "zero-width space (U+200B) after their first character, as in this sentence. Only your view shows it: the " +
+      "files and outputs themselves contain the normal characters, so describe them as normal text. This is " +
+      "deliberate, not tampering. When you write one of these strings yourself (in an answer, a file, an edit or " +
+      "a command), write it the way you see it, with the zero-width space; the harness turns it back into the " +
+      "normal characters in tool calls.",
+    empty: "Note from the serving layer: your previous reply ended without a tool call or an answer. Continue " +
+      "now: if a tool call is the next step, make it, using the tool-call format; otherwise give your answer.",
+    empty_again: "Note from the serving layer: your reply was empty again. Give your answer now, in text, from " +
+      "what you have, and say what is still unresolved.",
+    runaway: "Note from the serving layer: your thinking ended early because you wrote a literal closing think " +
+      "tag, and you went on thinking in your visible reply. Stop thinking now: make the tool call you need, or " +
+      "give your answer.",
+    malformed: "Note from the serving layer: your last tool call was malformed (it had no tool name) and was " +
+      "dropped. Make the call again, using the tool-call format, or give your answer.",
+    repeat_note: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
+      "returned identical results. Repeating them will not give new information. Use the results you already " +
+      "have: either take a different action or give your final answer now.",
+    repeat_final: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
+      "returned identical results, even after an earlier note. This call is blocked. Give your final answer now " +
+      "from the results you already have, and say what is still unresolved.",
+  },
+};
+
+// ---------------------------------------------------------------------------------------------------- escaping
+
+function reEsc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+/** esc: c ZW^k r -> c ZW^(k+1) r; unesc: c ZW^(k>=1) r -> c ZW^(k-1) r. unesc(esc(s)) === s for every s. */
+function makeEscaper(tokens) {
+  const toks = [...new Set(tokens)].filter((t) => t.length > 1).sort((a, b) => b.length - a.length);
+  if (!toks.length) return { esc: (s) => s, unesc: (s) => s, norm: (s) => s, tokens: [] };
+  const alt = (q) => toks.map((t) => reEsc(t[0]) + ZW + q + reEsc(t.slice(1))).join("|");
+  const escRe = new RegExp(alt("*"), "g"), unRe = new RegExp(alt("+"), "g");
+  const esc = (s) => s.replace(escRe, (m) => m[0] + ZW + m.slice(1));
+  const unesc = (s) => s.replace(unRe, (m) => m[0] + m.slice(2));
+  // the model's own text is in "written" form (an escaped tag means the real one), so it is unescaped first
+  return { esc, unesc, norm: (s) => esc(unesc(s)), tokens: toks };
+}
+
+const SKIP_KEYS = new Set(["type", "id", "toolCallId", "toolName", "providerOptions", "providerMetadata", "callID", "mime", "url"]);
+function deep(v, f) {
+  if (typeof v === "string") return f(v);
+  if (Array.isArray(v)) return v.map((x) => deep(x, f));
+  if (v && typeof v === "object") {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) o[k] = SKIP_KEYS.has(k) ? x : deep(x, f);
+    return o;
+  }
+  return v;
+}
+
+// ---------------------------------------------------------------------------------------------- leak decision
+
+const LEAD_TAG = /^\s*(?:§\d+[a-z]?§\s*)?/;
+const PARTIAL_TAG = /^\s*§\d*[a-z]?$/;
+const isLower = (c) => c !== c.toUpperCase() && c === c.toLowerCase();
+const isUpper = (c) => c !== c.toLowerCase() && c === c.toUpperCase();
+const isSpace = (c) => /\s/.test(c);
+
+/** Whether `text`, the first answer text after a reasoning/answer split, continues a thought that a literal
+ * </think> broke off: true / false / null (not enough text yet). Rule v3, calibrated on 1,186 hand-labelled
+ * transitions from real agent runs: 41/41 leaks (GLM 11, Qwen 30), 1 harmless false positive. */
+function leakRule(reasoning, text) {
+  if (!text.trim() || PARTIAL_TAG.test(text)) return null;
+  const h = text.replace(LEAD_TAG, "");  // Qwen writes its usual §N§ right after the stray </think>
+  if (!h || (h.length < 8 && END.startsWith(h))) return null;
+  if ("`\"'".includes(h[0]) && h.length < 3 && !h.startsWith("```")) return null;
+  const r = reasoning.trimEnd(), last = r.slice(-1);
+  const mid = !(last && ".!?".includes(last)) || r.endsWith("..") || r.endsWith("…");
+  if (h.startsWith(END)) return true;
+  const c = h[0];
+  if ("`\"'".includes(c)) {
+    if (h.startsWith("```")) return false;  // a fence starts a fresh answer
+    const n1 = h.slice(1, 2), n2 = h.slice(2, 3);  // closing delimiter: followed by the end, space, or punct + space
+    return n1 === "" || isSpace(n1) || (".,;:!?)]|".includes(n1) && (n2 === "" || isSpace(n2)));
+  }
+  if (")];,".includes(c)) return true;
+  return (isLower(c) || ".:=(?!<—–".includes(c)) && mid;
+}
+
+/** Inside leaked thinking, whether a literal </think> is the model's own close (true), another quote (false)
+ * or undecided (null). Ported from our server-side guard (calibrated on 157 tags), plus whitespace
+ * between the sentence end and the tag. */
+function closesThinking(before, after) {
+  before = before.replace(/[ \t\r\n]+$/, "");  // Qwen closes on its own line: "... these.\n</think>\n\nAll ..."
+  if (!/[.!?]$/.test(before) || before.endsWith("..") || before.endsWith("…")) return false;
+  if (!after) return null;
+  const c = after[0];
+  return " \t\r\n§#*|-".includes(c) || isUpper(c) || /\d/.test(c);
+}
+
+const blank = (s) => !s.replace(/§\d+[a-z]?§/g, "").trim();
+
+// --------------------------------------------------------------------------------------------- stream repair
+
+/** An OpenAI-compatible SSE stream transformer. push(text) and end() return a list of items in output order:
+ * strings (SSE text to forward) and actions ({type: "steer", reason} to perform before what follows,
+ * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
+class StreamRepair {
+  constructor(o = {}) {
+    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, ...o };
+    this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
+    this.phase = "start"; this.pend = ""; this.lpend = "";
+    this.calls = 0; this.dropped = 0; this.callIdx = new Map();
+    this.rfield = "reasoning_content"; this.tpl = null;
+    this.finish = null; this.cut = false; this.done = false;
+    this.events = [];
+  }
+  push(text) {
+    const out = [];
+    if (this.cut || this.done) return out;
+    this.buf += text;
+    let i;
+    while ((i = this.buf.indexOf("\n")) >= 0 && !this.cut) {
+      const line = this.buf.slice(0, i).replace(/\r$/, ""); this.buf = this.buf.slice(i + 1);
+      this._line(line, out);
+    }
+    if (this.cut) {
+      // the leaked thinking passed the cap: stop the upstream, steer, and finish the stream cleanly
+      out.push({ type: "cut" }, { type: "steer", reason: "runaway" }, this._chunk({}, "stop"), "data: [DONE]\n\n");
+      this.finish = "stop"; this.done = true; this.buf = "";
+    }
+    return out;
+  }
+  end() {
+    const out = [];
+    if (!this.cut && this.buf.trim()) { const l = this.buf; this.buf = ""; this._line(l, out); }
+    if (!this.cut && !this.done) this._flush(out, true);
+    return out;
+  }
+  // -- internals
+  _line(line, out) {
+    if (!line.trim()) return;
+    if (!line.startsWith("data:")) { out.push(line + "\n\n"); return; }
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") { this._flush(out, true); this.done = true; out.push("data: [DONE]\n\n"); return; }
+    let j;
+    try { j = JSON.parse(data); } catch { out.push(line + "\n\n"); return; }
+    const ch = Array.isArray(j.choices) && j.choices.length === 1 ? j.choices[0] : null;
+    if (!ch) { out.push(line + "\n\n"); return; }  // usage chunk, or n > 1 (not ours)
+    this.tpl = j;
+    const d = ch.delta ?? {};
+    const r = typeof d.reasoning_content === "string" ? d.reasoning_content : typeof d.reasoning === "string" ? d.reasoning : null;
+    if (typeof d.reasoning === "string" && typeof d.reasoning_content !== "string") this.rfield = "reasoning";
+    const c = typeof d.content === "string" ? d.content : null;
+    const tc = Array.isArray(d.tool_calls) ? d.tool_calls : null;
+    const fr = ch.finish_reason ?? null;
+    let changed = false;
+    // 1. reasoning: always forwarded as is
+    if (r) {
+      this.reasoning += r;
+      if (this.phase === "start") this.phase = "reasoning";
+    }
+    // 2. answer text
+    const cOut = [];
+    if (c) {
+      if (this.phase === "start" || (this.phase === "reasoning" && !this.o.leak)) { this.phase = "answer"; this.content += c; cOut.push(["c", c]); }
+      else if (this.phase === "answer") { this.content += c; cOut.push(["c", c]); }
+      else { changed = true; this._answer(c, cOut); }
+    }
+    if (this.cut) {  // nothing after the cut point is forwarded
+      if (r) out.push(this._chunk({ [this.rfield]: r }));
+      for (const [k, x] of cOut) out.push(this._chunk(k === "c" ? { content: x } : { [this.rfield]: x }));
+      return;
+    }
+    // 3. tool calls
+    let tcOut = tc;
+    if (tc) {
+      if (this.phase === "decide") { changed = true; this._decide(cOut, true); }
+      if (this.phase === "leak") { changed = true; this._endLeak(cOut, "tool call"); }
+      if (this.o.toolcall) {
+        tcOut = [];
+        for (const e of tc) {
+          const idx = e.index ?? 0, known = this.callIdx.get(idx);
+          if (known === "drop") { changed = true; continue; }
+          if (known === undefined) {
+            if (!e.function?.name) {
+              this.callIdx.set(idx, "drop"); this.dropped++; changed = true;
+              this.events.push({ mode: "toolcall", action: "dropped", why: "no name", index: idx, has_id: !!e.id });
+              continue;
+            }
+            this.callIdx.set(idx, "ok"); this.calls++;
+            if (!e.id) {
+              changed = true;
+              const id = "call_qg" + randomBytes(9).toString("hex");
+              this.events.push({ mode: "toolcall", action: "id added", index: idx, name: e.function.name });
+              tcOut.push({ ...e, id, type: e.type ?? "function" });
+              continue;
+            }
+          }
+          tcOut.push(e);
+        }
+      } else this.calls += tc.filter((e) => e.function?.name).length;
+    }
+    // 4. finish
+    let frOut = fr, steer = null;
+    if (fr) {
+      if (this.phase === "decide") { changed = true; this._decide(cOut, true); }
+      if (this.phase === "leak") { changed = true; this._endLeak(cOut, null); }
+      if (fr === "tool_calls" && this.calls === 0 && this.dropped > 0) {
+        frOut = "stop"; changed = true; steer = "malformed";
+      } else if (fr === "stop" && this.o.empty && this.o.hasTools && this.calls === 0 && blank(this.content)) {
+        steer = "empty";
+      }
+      this.finish = frOut;
+    }
+    if (!changed) {
+      if (steer) out.push({ type: "steer", reason: steer });
+      out.push(line + "\n\n");
+      return;
+    }
+    // rebuild: reasoning, then the answer/reasoning pieces, then tool calls, then the finish
+    if (r) out.push(this._chunk({ [this.rfield]: r }));
+    for (const [k, s] of cOut) out.push(this._chunk(k === "c" ? { content: s } : { [this.rfield]: s }));
+    if (tcOut && tcOut.length) out.push(this._chunk({ tool_calls: tcOut }));
+    if (steer) out.push({ type: "steer", reason: steer });
+    if (frOut) out.push(this._chunk({}, frOut));
+  }
+  _chunk(delta, finish = null) {
+    const t = this.tpl ?? {};
+    const j = { ...t, choices: [{ index: 0, delta, finish_reason: finish }] };
+    delete j.usage;
+    return "data: " + JSON.stringify(j) + "\n\n";
+  }
+  _answer(c, o) {
+    if (this.phase === "reasoning") { this.phase = "decide"; this.pend = c; return this._decide(o, false); }
+    if (this.phase === "decide") { this.pend += c; return this._decide(o, false); }
+    if (this.phase === "leak") return this._leakFeed(c, o);
+  }
+  _decide(o, final) {
+    const d = leakRule(this.reasoning, this.pend);
+    if (d === null && !final && this.pend.length < this.o.hold) return;
+    const p = this.pend; this.pend = "";
+    if (d) {
+      this.phase = "leak";
+      this.events.push({ mode: "leak", action: "rerouted", head: p.slice(0, 80) });
+      this._emitR("<" + ZW + "/think>", o);  // the tag the server swallowed, in written form
+      this._leakFeed(p, o);
+    } else {
+      this.phase = "answer";
+      if (p) { this.content += p; o.push(["c", p]); }
+    }
+  }
+  _leakFeed(c, o) {
+    this.lpend += c;
+    while (this.phase === "leak" && !this.cut) {
+      const k = this.lpend.indexOf(END);
+      if (k < 0) {
+        let keep = 0;
+        for (let n = Math.min(END.length - 1, this.lpend.length); n > 0; n--) if (END.startsWith(this.lpend.slice(-n))) { keep = n; break; }
+        this._emitR(this.lpend.slice(0, this.lpend.length - keep), o);
+        this.lpend = this.lpend.slice(this.lpend.length - keep);
+        return;
+      }
+      const head = this.lpend.slice(0, k), after = this.lpend.slice(k + END.length);
+      const cl = closesThinking(this.reasoning + head, after);
+      if (cl === null) { this._emitR(head, o); this.lpend = this.lpend.slice(k); return; }
+      if (cl) {
+        this._emitR(head, o);
+        this.phase = "answer"; this.lpend = "";
+        const ev = this.events.findLast?.((e) => e.mode === "leak") ?? this.events.filter((e) => e.mode === "leak").pop();
+        if (ev) ev.closed = true;
+        const rest = after.replace(/^\s+/, "");
+        if (rest) { this.content += rest; o.push(["c", rest]); }
+        return;
+      }
+      this._emitR(head + "<" + ZW + "/think>", o);  // another quote of the tag
+      this.lpend = after;
+    }
+  }
+  _emitR(s, o) {
+    if (!s) return;
+    this.reasoning += s; this.routed += s;
+    o.push(["r", s]);
+    if (this.routed.length > this.o.cap && !this.cut) {
+      this.cut = true;
+      this.events.push({ mode: "leak", action: "cut", chars: this.routed.length });
+    }
+  }
+  _endLeak(o, why) {
+    if (this.lpend) { const l = this.lpend; this.lpend = ""; this.reasoning += l; this.routed += l; o.push(["r", l]); }
+    const ev = this.events.filter((e) => e.mode === "leak").pop();
+    this.phase = "answer";
+    if (why) { if (ev) ev.ended_by = why; return; }
+    // the stream finished inside leaked thinking: show it as the answer too, so nothing can be hidden
+    if (this.calls === 0 && this.routed.trim()) {
+      if (ev) ev.reshown = this.routed.length;
+      this.content += this.routed; o.push(["c", this.routed]);
+    }
+  }
+  _flush(out, final) {
+    const o = [];
+    if (this.phase === "decide") this._decide(o, final);
+    if (this.phase === "leak" && final) this._endLeak(o, null);
+    for (const [k, s] of o) out.push(this._chunk(k === "c" ? { content: s } : { [this.rfield]: s }));
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ repeat guard
+
+function stable(v) {
+  if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
+  if (v && typeof v === "object") return "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
+  return JSON.stringify(v ?? null);
+}
+
+class RepeatGuard {
+  constructor(threshold = 3, escalateAfter = 2) { this.t = threshold; this.e = escalateAfter; this.h = new Map(); this.p = new Map(); this.b = new Map(); }
+  /** Returns the block text, or null to let the call run. */
+  before(sid, tool, input) {
+    const sig = tool + "\u0000" + stable(input);
+    const h = this.h.get(sid) ?? [];
+    let n = 0;
+    for (let i = h.length - 1; i >= 0 && h[i].sig === sig; i--) n++;
+    if (n >= this.t - 1 && h.slice(-n).every((x) => x.result === h[h.length - 1].result)) {
+      const key = sid + "\u0000" + sig, b = (this.b.get(key) ?? 0) + 1;
+      this.b.set(key, b);
+      return { n: n + 1, final: b > this.e, tool };
+    }
+    const p = this.p.get(sid) ?? []; p.push({ tool, sig }); this.p.set(sid, p);
+    return null;
+  }
+  after(sid, tool, result) {
+    const p = this.p.get(sid) ?? [];
+    const i = p.findIndex((x) => x.tool === tool);
+    if (i < 0) return;
+    const { sig } = p.splice(i, 1)[0];
+    const h = this.h.get(sid) ?? [];
+    if (h.length && h[h.length - 1].sig !== sig) for (const k of [...this.b.keys()]) if (k.startsWith(sid + "\u0000")) this.b.delete(k);
+    h.push({ sig, result: typeof result === "string" ? result : stable(result ?? null) });
+    if (h.length > 16) h.splice(0, h.length - 16);
+    this.h.set(sid, h);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------- helpers
+
+let idCounter = 0, lastMs = 0;
+const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/** An opencode-style ascending message id ("msg_" + 12 hex of (ms * 0x1000 + counter) mod 2^48 + 14 base62),
+ * so a steered message sorts after the turn it follows. */
+function ascendingId(prefix = "msg", now = Date.now()) {
+  if (now !== lastMs) { lastMs = now; idCounter = 0; }
+  idCounter++;
+  const v = (BigInt(now) * 0x1000n + BigInt(idCounter)) & 0xffffffffffffn;
+  const rnd = [...randomBytes(14)].map((x) => B62[x % 62]).join("");
+  return `${prefix}_${v.toString(16).padStart(12, "0")}${rnd}`;
+}
+
+function loadConfig(path) {
+  const cfg = JSON.parse(JSON.stringify(DEFAULTS));
+  try {
+    if (path && existsSync(path)) {
+      const u = JSON.parse(readFileSync(path, "utf8"));
+      for (const [k, v] of Object.entries(u)) {
+        if (k === "texts" || k === "families") cfg[k] = { ...cfg[k], ...v };
+        else cfg[k] = v;
+      }
+    }
+  } catch (e) { cfg._error = String(e); }
+  return cfg;
+}
+
+function resolveModel(cfg, model) {
+  const id = String(model?.id ?? "");
+  for (const r of cfg.models ?? []) {
+    try {
+      if (new RegExp(r.match, "i").test(id)) return { family: r.family ?? null, features: new Set(r.features ?? []) };
+    } catch {}
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------------------------------------------ plugin
+
+const plugin = {
+  id: "opencode-quirk-guard",
+  setup: async (context) => {
+    const cfgPath = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "quirk-guard.json");
+    const cfg = loadConfig(cfgPath);
+    const logDir = cfg.log_dir || join(homedir(), ".local", "share", "opencode-quirk-guard");
+    const log = (rec) => {
+      try {
+        mkdirSync(logDir, { recursive: true });
+        const day = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        appendFileSync(join(logDir, `quirk-guard-${day}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), v: VERSION, ...rec }) + "\n");
+      } catch {}
+    };
+    const session = context?.session, tool = context?.tool;
+    const can = { synthetic: typeof session?.synthetic === "function", get: typeof session?.get === "function",
+                  shook: typeof session?.hook === "function", thook: typeof tool?.hook === "function" };
+    log({ type: "setup", enabled: cfg.enabled !== false, config: existsSync(cfgPath) ? cfgPath : null, config_error: cfg._error ?? null,
+          can, bun: process.versions?.bun ?? null, app: context?.app?.version ?? null });
+    if (cfg.enabled === false || !can.shook) return async () => {};
+
+    const escapers = new Map();
+    const escaperFor = (family) => {
+      if (!family) return null;
+      if (!escapers.has(family)) escapers.set(family, makeEscaper(cfg.families?.[family] ?? FAMILIES[family] ?? []));
+      return escapers.get(family);
+    };
+    const sess = new Map();  // sessionID -> {model, agent, rule, hasTools, steers, empties}
+    const S = (sid) => { if (!sess.has(sid)) sess.set(sid, { steers: 0, empties: 0 }); return sess.get(sid); };
+    const skipAgent = (agent) => (cfg.skip_agents ?? []).some((p) => { try { return new RegExp(p).test(agent ?? ""); } catch { return false; } });
+    const ruleFor = async (sid) => {
+      const s = S(sid);
+      if (s.rule !== undefined) return s.rule;
+      let model = s.model;
+      if (!model && can.get) { try { model = (await session.get({ sessionID: sid }))?.model; } catch {} }
+      if (!model) return null;
+      s.model = model; s.rule = resolveModel(cfg, model);
+      return s.rule;
+    };
+    const repeat = new RepeatGuard(cfg.repeat_threshold, cfg.repeat_escalate_after);
+
+    const steer = async (sid, reason) => {
+      const s = S(sid);
+      const rec = { type: "intervention", mode: "steer", reason, session: sid, model: s.model?.id ?? null, agent: s.agent ?? null };
+      if (!can.synthetic) return log({ ...rec, action: "skipped", why: "session.synthetic unavailable" });
+      if (skipAgent(s.agent)) return log({ ...rec, action: "skipped", why: "hidden agent" });
+      if (s.steers >= cfg.max_steers_in_a_row) return log({ ...rec, action: "skipped", why: "max_steers_in_a_row" });
+      let text = cfg.texts[reason];
+      if (reason === "empty") {
+        s.empties++;
+        if (s.empties > cfg.empty_max_steers) return log({ ...rec, action: "skipped", why: "empty_max_steers" });
+        if (s.empties > 1) text = cfg.texts.empty_again;
+      }
+      s.steers++;
+      try {
+        await session.synthetic({ sessionID: sid, id: ascendingId(), text, delivery: "steer" });
+        log({ ...rec, action: "steered", n: s.steers });
+      } catch (e) { log({ ...rec, action: "failed", error: String(e).slice(0, 300) }); }
+    };
+
+    // F1: escape control strings in everything the model reads, and explain it
+    await session.hook("context", async (d) => {
+      try {
+        const s = S(d.sessionID);
+        s.model = d.model ?? s.model; s.agent = d.agent ?? s.agent; s.rule = resolveModel(cfg, s.model);
+        const rule = s.rule;
+        if (!rule?.features.has("escape")) return;
+        const e = escaperFor(rule.family);
+        if (!e || !e.tokens.length) return;
+        const NOTE = cfg.texts.sys_note.replace("{examples}",
+          (EXAMPLES[rule.family] ?? e.tokens.slice(-4)).map((t) => t[0] + ZW + t.slice(1)).join(", "));
+        const MARK = "[quirk-guard: control strings]";
+        d.messages = d.messages.map((m) => deep(m, m.role === "assistant" ? e.norm : e.esc));
+        d.system = d.system.map((x) => JSON.stringify(x).includes(MARK) ? x : deep(x, e.esc));
+        if (!d.system.some((x) => JSON.stringify(x).includes(MARK))) {
+          const sample = d.system[d.system.length - 1];
+          d.system.push(sample && typeof sample === "object" && "text" in sample ? { ...sample, text: NOTE } : { type: "text", text: NOTE });
+        }
+      } catch (err) { log({ type: "error", hook: "context", error: String(err?.stack ?? err).slice(0, 600) }); }
+    });
+
+    await session.hook("http.request", async (d) => {
+      try {
+        if (d.kind !== "primary") return;
+        const body = await d.request.clone().text();
+        const j = JSON.parse(body);
+        S(d.sessionID).hasTools = Array.isArray(j.tools) && j.tools.length > 0 && j.tool_choice !== "none";
+      } catch {}
+    });
+
+    // F2, F3, F6 (+ the turn log): rewrite the model's stream
+    await session.hook("http.response", async (d) => {
+      try {
+        if (d.kind !== "primary" || !d.response?.ok || !d.response.body) return;
+        const sid = d.sessionID, s = S(sid);
+        if (d.model) { s.model = { ...s.model, ...d.model }; if (s.rule === undefined) s.rule = resolveModel(cfg, s.model); }
+        const rule = s.rule ?? resolveModel(cfg, d.model);
+        if (!rule) return;
+        const f = rule.features;
+        if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
+        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"),
+                                      hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars });
+        const reader = d.response.body.getReader(), dec = new TextDecoder(), enc = new TextEncoder();
+        let finished = false, bypass = false;
+        const t0 = Date.now();
+        const turnLog = () => {
+          if (!f.has("log")) return;
+          for (const ev of sr.events) log({ type: "intervention", session: sid, model: d.model?.id ?? null, ...ev });
+          log({ type: "turn", session: sid, model: d.model?.id ?? null, agent: s.agent ?? null, reasoning_chars: sr.reasoning.length,
+                answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
+                leak: sr.events.some((e) => e.mode === "leak"), wall_s: (Date.now() - t0) / 1000, bypass });
+          if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; }
+        };
+        const emit = async (items, ctrl) => {
+          let n = 0;
+          for (const it of items) {
+            if (typeof it === "string") { if (it) { ctrl.enqueue(enc.encode(it)); n++; } }
+            else if (it.type === "cut") { try { await reader.cancel(); } catch {} }
+            else if (it.type === "steer") await steer(sid, it.reason);
+          }
+          return n;
+        };
+        const stream = new ReadableStream({
+          // A pull that enqueues nothing is not called again for a read already waiting (the Streams spec), so
+          // keep reading until something is forwarded: held text (a leak decision) would otherwise stall the turn.
+          async pull(ctrl) {
+            for (;;) {
+              if (finished) { ctrl.close(); return; }
+              let r;
+              try { r = await reader.read(); } catch (e) { finished = true; turnLog(); ctrl.error(e); return; }
+              if (r.done) {
+                if (!bypass) { try { await emit(sr.end(), ctrl); } catch (e) { log({ type: "error", hook: "http.response end", error: String(e).slice(0, 400) }); } }
+                finished = true; turnLog(); ctrl.close(); return;
+              }
+              if (bypass) { ctrl.enqueue(r.value); return; }
+              const text = dec.decode(r.value, { stream: true });
+              let items;
+              try { items = sr.push(text); }
+              catch (e) {
+                bypass = true;
+                log({ type: "error", hook: "http.response", error: String(e?.stack ?? e).slice(0, 600), held: sr.pend.length + sr.lpend.length });
+                const held = (sr.pend || "") + (sr.lpend || "");
+                items = held ? [sr._chunk({ content: held }), text] : [text];
+              }
+              const n = await emit(items, ctrl);
+              if (sr.cut) { finished = true; turnLog(); ctrl.close(); return; }
+              if (n > 0) return;
+            }
+          },
+          cancel(reason) { try { reader.cancel(reason); } catch {} },
+        });
+        d.response = new Response(stream, { status: d.response.status, statusText: d.response.statusText, headers: d.response.headers });
+      } catch (err) { log({ type: "error", hook: "http.response", error: String(err?.stack ?? err).slice(0, 600) }); }
+    });
+
+    if (can.thook) {
+      // F1 (tool side) and F5
+      await tool.hook("execute.before", async (d) => {
+        let block = null;
+        try {
+          const rule = await ruleFor(d.sessionID);
+          if (!rule) return;
+          if (rule.features.has("escape")) {
+            const e = escaperFor(rule.family);
+            if (e && e.tokens.length) {
+              const before = JSON.stringify(d.input);
+              d.input = deep(d.input, e.unesc);
+              if (before !== JSON.stringify(d.input) && rule.features.has("log"))
+                log({ type: "intervention", mode: "escape", action: "unescaped tool input", session: d.sessionID, tool: d.tool });
+            }
+          }
+          if (rule.features.has("repeat")) {
+            const b = repeat.before(d.sessionID, d.tool, d.input);
+            if (b) {
+              block = (b.final ? cfg.texts.repeat_final : cfg.texts.repeat_note).replace("{n}", String(b.n)).replace("{tool}", b.tool);
+              log({ type: "intervention", mode: "repeat", action: b.final ? "blocked (final)" : "blocked", session: d.sessionID, tool: d.tool, n: b.n });
+            }
+          }
+        } catch (err) { log({ type: "error", hook: "execute.before", error: String(err?.stack ?? err).slice(0, 600) }); }
+        if (block) throw new Error(block);
+      });
+      await tool.hook("execute.after", async (d) => {
+        try {
+          const rule = await ruleFor(d.sessionID);
+          if (!rule?.features.has("repeat")) return;
+          const c = d.result?.content;
+          repeat.after(d.sessionID, d.tool, typeof c === "string" ? c : c ?? d.status ?? null);
+        } catch (err) { log({ type: "error", hook: "execute.after", error: String(err?.stack ?? err).slice(0, 600) }); }
+      });
+    }
+    return async () => {};
+  },
+};
+
+// for the tests (node --test); the loader only uses id and setup
+plugin._internals = { VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair,
+                      RepeatGuard, ascendingId, loadConfig, resolveModel };
+export default plugin;
