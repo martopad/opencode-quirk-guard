@@ -135,7 +135,7 @@ test("http.response: a stream delivered one event at a time, with held text, doe
 });
 
 test("http.response: a budget cut steers with the budget note, then the firmer one; a productive turn resets it", async () => {
-  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200 }));
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200, models: [{ match: "^glm-", family: "glm", features: ["escape", "leak", "empty", "toolcall", "repeat", "budget", "log"] }, { match: ".", features: ["log"] }] }));
   const { hooks, steers } = await host();
   let body = "";
   for (let i = 0; i < 30; i++) body += R("planning the whole change, part " + i + ". ");
@@ -157,7 +157,7 @@ test("http.response: a budget cut steers with the budget note, then the firmer o
 });
 
 test("http.response: after max_steers_in_a_row cuts, the next long step is not cut, so the run is never ended by a cut", async () => {
-  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200 }));
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200, models: [{ match: "^glm-", family: "glm", features: ["escape", "leak", "empty", "toolcall", "repeat", "budget", "log"] }, { match: ".", features: ["log"] }] }));
   const { hooks, steers } = await host();
   let body = "";
   for (let i = 0; i < 30; i++) body += R("planning the whole change, part " + i + ". ");
@@ -175,5 +175,19 @@ test("http.response: after max_steers_in_a_row cuts, the next long step is not c
   await turn(R("ok.") + C("Done.") + F("stop"));  // a productive turn resets the allowance
   assert.equal((await turn(body + F("length"))).finish, "stop");
   assert.equal(steers.length, 4);
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
+});
+
+test("the budget is off by default: with the default features a long step is not cut, even with a tiny budget_chars", async () => {
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200 }));
+  const { hooks, steers } = await host();
+  let body = "";
+  for (let i = 0; i < 30; i++) body += R("planning the whole change, part " + i + ". ");
+  const d = { sessionID: "off1", kind: "primary", model: GLM, response: new Response(body + C("Answer.") + F("stop")) };
+  await hooks["s:http.response"](d);
+  const o = parse(await d.response.text());
+  assert.equal(steers.length, 0);
+  assert.equal(o.content, "Answer.");
+  assert.ok(o.reasoning.length > 600);
   writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
 });

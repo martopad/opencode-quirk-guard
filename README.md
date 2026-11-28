@@ -32,7 +32,7 @@ A harness can fix these without touching the server.
 |---|---|
 | `escape` | **Input:** in everything the model reads, control strings are shown with U+200B after their first character, and a system note explains the convention. **Tool inputs:** they are turned back before the tool runs, so files and commands get the real characters. **Reversible:** a string that is already escaped gets one more U+200B. **Deterministic:** prompts stay byte-stable, so prefix caches keep hitting. |
 | `leak` | **Repair:** the answer stream is rewritten. When the answer starts by continuing a thought (a closing quote or backtick, a mid-sentence lowercase continuation and the like), the text goes back to the reasoning until the model's own close. **Safety:** a leak that never closes is shown as the answer too, so nothing is hidden. **Runaway cap:** past `leak_cap_chars`, the stream is cut and the model steered. |
-| `budget` | **Agent steps only** (tools offered): when a step's reasoning plus visible text passes `budget_chars` (default 64,000) without a tool call, the stream is cut and the model is steered to take the next step from the thinking it already has (the thinking stays in the history). A second cut in a row gets a firmer note. Visible text counts too, so a leak the leak rule misses is caught as well. Never applied to chat-style turns, where long thinking that converges is normal. Off unless the model's `features` include it (on by default for `glm-`). |
+| `budget` | **Experimental, off by default** (add `"budget"` to a model's `features`). **Agent steps only** (tools offered): when a step's reasoning plus visible text passes `budget_chars` (default 64,000) without a tool call, the stream is cut and the model is steered to take the next step from the thinking it already has (opencode keeps that thinking in the history). Visible text counts too. With it on, it replaces `leak_cap_chars`. A cut is made only when its steer can follow (`max_steers_in_a_row`, never for hidden agents), because a cut without a steer ends the run. **It did not help in our live runs:** see "The budget". |
 | `empty` | A turn with no text and no tool call (while tools were offered) gets a steer to continue, at most `empty_max_steers` times in a row. |
 | `toolcall` | A tool-call delta without an id gets one. One without a name is dropped, and the model steered. |
 | `repeat` | The 3rd identical tool call with identical results is blocked with a note; later identical calls get a final note. |
@@ -50,9 +50,17 @@ while a continuation starts with a lowercase letter, a closing delimiter or emph
 sentence punctuation or a backslash. It is a heuristic with a safety net: a false positive only moves a short text
 into the reasoning (and an unclosed one is shown as the answer too), and a miss is bounded by the budget.
 
-**The budget's calibration.** In 482 recorded GLM-5.3-Flash agent steps, the longest step that was a normal
-productive one had 49,869 characters of reasoning. The default of 64,000 cuts none of them, and cuts all the
-runaways (66K to 137K characters).
+## The budget
+
+In 482 recorded GLM-5.3-Flash agent steps, the longest normal productive step had 49,869 characters of reasoning, and
+the runaways (no answer, no tool call) had 66K to 137K; a 64,000 threshold cuts none of the normal steps. Replayed
+through the plugin it cuts 5 of the 482: 3 runaways and 2 steps that ran 96K and 130K characters before making a call.
+
+**In live runs on a task that makes the model plan for a long time at the start, cut-and-steer did not shorten the
+planning.** Four runs of the same task, all timed out or ended without a pass: after each cut the model, which sees its
+earlier thinking in the history, planned again for another ~64K characters (84% of one run's model time went to four
+such steps). So the plugin cuts a runaway only when you ask it to, and the better lever in our setup is probably the
+reasoning effort. Replaying the recorded steps is the way to try other thresholds.
 
 ## Install
 

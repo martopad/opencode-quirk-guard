@@ -21,7 +21,8 @@
 //             budget_chars with no tool call yet is cut, and the model steered to take the next step from the
 //             thinking it has (kept in the history). Visible text counts too, so a leak the leak rule misses is
 //             still caught. Off for chat-style turns, where long thinking that converges is normal. With it on,
-//             it replaces leak_cap_chars. A cut is made only when its steer can follow (at most
+//             it replaces leak_cap_chars. OFF by default (add "budget" to a model's features); experimental: a cut
+//             did not shorten a long planning phase in live runs. A cut is made only when its steer can follow (at most
 //             max_steers_in_a_row in a row, never for hidden agents): a cut without a steer would end the run.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
@@ -61,7 +62,7 @@ const DEFAULTS = {
   // first match on the model id wins (case-insensitive regex)
   models: [
     { match: "deepseek", features: ["log"] },  // DeepSeek V4.1: its quirks are handled server-side in our setup
-    { match: "^glm-", family: "glm", features: [...ALL, "budget"] },
+    { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: ".", features: ["repeat", "log"] },
   ],
@@ -69,9 +70,10 @@ const DEFAULTS = {
   skip_agents: ["^magic-context"],  // never steered (hidden helper agents)
   leak_cap_chars: 32000,   // GLM's p99 reasoning part in our agent runs; a runaway leak reached 105K
   hold_max_chars: 400,     // an undecided answer start is released as answer after this
-  // thinking budget per agent step (reasoning + visible text before a tool call): in 399 recorded GLM-5.3-Flash agent
-  // turns the longest one that still ended in a tool call or an answer had 49,869 reasoning characters (visible text
-  // before a call is ~100 chars, final answers 2-5K); the runaways produced nothing (66K-137K)
+  // thinking budget per agent step (reasoning + visible text before a tool call). OFF by default: add "budget" to a
+  // model's features to use it. In 482 recorded GLM-5.3-Flash agent steps the longest normal step had 49,869
+  // reasoning characters and the runaways 66K-137K, but in live runs a cut did not get the model out of a long
+  // planning phase: each steered step planned again (see the README)
   budget_chars: 64000,
   empty_max_steers: 2,
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
