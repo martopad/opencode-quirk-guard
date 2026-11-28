@@ -44,7 +44,7 @@ applied to magic-context's hidden helper agents (`skip_agents`).
 **Failing open:** every hook does. An internal error is logged, and the original passes through.
 
 **The leak decision rule** (v7) is calibrated on 1,797 hand-labelled reasoning→answer transitions from real agent
-runs (see "Tests"): 81 of 82 labelled leaks caught and 2 harmless false positives. The idea: after a sentence that
+runs (see "Tests"): 82 of 83 labelled leaks caught and 2 harmless false positives. The idea: after a sentence that
 broke off, a fresh answer starts with an uppercase or caseless letter, a digit, Markdown structure or a pictograph,
 while a continuation starts with a lowercase letter, a closing delimiter or emphasis mark, a dash, a math symbol,
 sentence punctuation or a backslash. It is a heuristic with a safety net: a false positive only moves a short text
