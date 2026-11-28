@@ -155,3 +155,25 @@ test("http.response: a budget cut steers with the budget note, then the firmer o
   assert.match(steers[2].text, /ran past the budget \(/);
   writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
 });
+
+test("http.response: after max_steers_in_a_row cuts, the next long step is not cut, so the run is never ended by a cut", async () => {
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), budget_chars: 200 }));
+  const { hooks, steers } = await host();
+  let body = "";
+  for (let i = 0; i < 30; i++) body += R("planning the whole change, part " + i + ". ");
+  const turn = async (b) => {
+    const d = { sessionID: "m1", kind: "primary", model: GLM, response: new Response(b) };
+    await hooks["s:http.response"](d);
+    return parse(await d.response.text());
+  };
+  for (let i = 0; i < 3; i++) assert.equal((await turn(body + F("length"))).finish, "stop");  // cut and steered
+  assert.equal(steers.length, 3);
+  const o = await turn(body + C("Final answer.") + F("stop"));  // the allowance is used: run on, uncut
+  assert.equal(steers.length, 3);
+  assert.equal(o.content, "Final answer.");
+  assert.ok(o.reasoning.length > 600);
+  await turn(R("ok.") + C("Done.") + F("stop"));  // a productive turn resets the allowance
+  assert.equal((await turn(body + F("length"))).finish, "stop");
+  assert.equal(steers.length, 4);
+  writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
+});

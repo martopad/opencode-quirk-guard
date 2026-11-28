@@ -151,13 +151,15 @@ test("budget: not without tools, not after an answer or a call started, not when
   assert.deepEqual(run(SR({ budget: 300 }), R("ok.") + call(0, "c1", "read", "{}") + long + F("tool_calls")).actions, []);
 });
 
-test("budget: leaked thinking counts, and the leak cap fires first when it is smaller", () => {
+test("budget: leaked thinking counts; the leak cap guards only when there is no budget", () => {
   let leak = R("the tag `") + C("` ends it, and");
   for (let i = 0; i < 40; i++) leak += C(" the thought goes on " + i + ",");
   const a = SR({ budget: 200, cap: 10000 });
   assert.deepEqual(run(a, leak + F("stop")).actions.map((x) => x.reason).filter(Boolean), ["budget"]);
-  const b = SR({ budget: 100000, cap: 200 });
+  const b = SR({ budget: 0, cap: 200 });  // without a budget the leak cap guards
   assert.deepEqual(run(b, leak + F("stop")).actions.map((x) => x.reason).filter(Boolean), ["runaway"]);
+  const c = SR({ budget: 100000, cap: 200 });  // with a budget the cap is not used: the leak runs on to the budget
+  assert.deepEqual(run(c, leak + F("stop")).actions, []);
 });
 
 test("budget: visible text counts while no tool call has happened (a leak the rule missed)", () => {
@@ -167,4 +169,18 @@ test("budget: visible text counts while no tool call has happened (a leak the ru
   const { actions } = run(sr, input + F("stop"));
   assert.deepEqual(actions.map((a) => a.reason).filter(Boolean), ["budget"]);
   assert.ok(sr.content.length + sr.reasoning.length > 300 && sr.content.length + sr.reasoning.length < 360);
+});
+
+test("no cut without a steer: with steerOk false nothing is cut, the turn runs on and is logged once", () => {
+  let long = R("start. ");
+  for (let i = 0; i < 40; i++) long += R("more thinking, part " + i + ". ");
+  const a = SR({ budget: 300, steerOk: false }), ra = run(a, long + C("Answer.") + F("stop"));
+  assert.deepEqual(ra.actions, []);
+  assert.equal(parse(ra.text).content, "Answer.");
+  assert.equal(a.cut, false);
+  assert.deepEqual(a.events.filter((e) => e.action === "not cut").map((e) => e.mode + ":" + e.why), ["budget:no steer left"]);
+  const leak = R("the tag `") + C("` ends it, and") + C(" more".repeat(100));
+  const b = SR({ budget: 0, cap: 200, steerOk: false }), rb = run(b, leak + F("stop"));
+  assert.deepEqual(rb.actions, []);
+  assert.deepEqual(b.events.filter((e) => e.action === "not cut").map((e) => e.mode), ["leak"]);
 });

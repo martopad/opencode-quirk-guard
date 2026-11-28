@@ -20,7 +20,9 @@
 //   budget    A thinking budget for agent turns (tools offered): a step whose reasoning plus visible text passes
 //             budget_chars with no tool call yet is cut, and the model steered to take the next step from the
 //             thinking it has (kept in the history). Visible text counts too, so a leak the leak rule misses is
-//             still caught. Off for chat-style turns, where long thinking that converges is normal.
+//             still caught. Off for chat-style turns, where long thinking that converges is normal. With it on,
+//             it replaces leak_cap_chars. A cut is made only when its steer can follow (at most
+//             max_steers_in_a_row in a row, never for hidden agents): a cut without a steer would end the run.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -197,7 +199,7 @@ const blank = (s) => !s.replace(/§\d+[a-z]?§/g, "").trim();
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, budget: 0, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
@@ -378,16 +380,23 @@ class StreamRepair {
     if (!s) return;
     this.reasoning += s; this.routed += s;
     o.push(["r", s]);
-    if (this.routed.length > this.o.cap && !this.cut) {
+    // the leak cap guards models without a budget; with one, the budget counts the routed text as well
+    if (!this.o.budget && this.routed.length > this.o.cap && !this.cut && this._mayCut("leak", this.routed.length)) {
       this.cut = true; this.cutReason = "runaway";
       this.events.push({ mode: "leak", action: "cut", chars: this.routed.length });
     }
     this._budgetCut();
   }
+  /** A cut is only safe when the steer that continues the session can follow it; otherwise the turn would just end. */
+  _mayCut(mode, chars) {
+    if (this.o.steerOk) return true;
+    if (!this._noSteer) { this._noSteer = true; this.events.push({ mode, action: "not cut", why: "no steer left", chars }); }
+    return false;
+  }
   _budgetCut() {
     if (this.cut || !this.o.budget || !this.o.hasTools || this.calls > 0) return false;
     const used = this.reasoning.length + this.content.length;
-    if (used <= this.o.budget) return false;
+    if (used <= this.o.budget || !this._mayCut("budget", used)) return false;
     this.cut = true; this.cutReason = "budget";
     this.events.push({ mode: "budget", action: "cut", chars: used, reasoning_chars: this.reasoning.length, answer_chars: this.content.length });
     return true;
@@ -593,7 +602,8 @@ const plugin = {
         if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
         const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
-                                      budget: f.has("budget") ? cfg.budget_chars : 0 });
+                                      budget: f.has("budget") ? cfg.budget_chars : 0,
+                                      steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
         const reader = d.response.body.getReader(), dec = new TextDecoder(), enc = new TextEncoder();
         let finished = false, bypass = false;
         const t0 = Date.now();
