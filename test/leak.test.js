@@ -26,6 +26,10 @@ const CASES = [
   ["…", "`", null, "lone backtick: wait"],
   ["…", "  ", null, "whitespace: wait"],
   ["removes `<think>...", "` blocks from model output", true, "ellipsis is no sentence end"],
+  // v3 misses found in a validation run (2026-11-28), caught by v4
+  ["is appended:\n\n```\nreasoning\nConsidering the limited time.\n", "```\n\nProbably: `reasoning + text`", true, "fence closing the reasoning's open block"],
+  ["the model produces nothing after `", "`). In that case, we should also", true, "closing backtick + a punctuation run"],
+  ["Done.", "`.ssh` is outside my allowed directories", false, "opening span that starts with a dot"],
 ];
 
 test("leak rule on the real-case shapes", () => {
@@ -46,17 +50,16 @@ test("closesThinking", () => {
 // Optional: the hand-labelled corpus of real reasoning->answer transitions (JSONL: reasoning_tail, text_head, leak,
 // v3, v4, set). It is not published (it holds model output about private code); point QUIRK_GUARD_CORPUS at a copy.
 const CORPUS = process.env.QUIRK_GUARD_CORPUS;
-test("the recorded transitions: same decisions as the reference rule v3; every calibration leak caught",
+test("the recorded transitions: same decisions as the reference rule v4; every labelled leak caught",
   { skip: !(CORPUS && existsSync(CORPUS)) && "set QUIRK_GUARD_CORPUS to run" }, () => {
     const recs = readFileSync(CORPUS, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     let caught = 0, leaks = 0, fp = 0;
     for (const r of recs) {
       const js = leakRule(r.reasoning_tail, r.text_head);
-      assert.equal(js, r.v3, `${r.key}: JS ${js} vs reference ${r.v3}`);
-      if (r.set !== "calibration") continue;
+      assert.equal(js, r.v4, `${r.key}: JS ${js} vs reference ${r.v4}`);
       if (r.leak) { leaks++; if (js) caught++; } else if (js) fp++;
     }
     assert.ok(leaks > 0);
-    assert.equal(caught, leaks, `caught ${caught} of ${leaks} calibration leaks`);
+    assert.equal(caught, leaks, `caught ${caught} of ${leaks} labelled leaks`);
     assert.ok(fp <= 1, `false positives: ${fp}`);
   });

@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const ZW = "​";
 const END = "</think>";
 
@@ -130,21 +130,21 @@ const isUpper = (c) => c !== c.toLowerCase() && c === c.toUpperCase();
 const isSpace = (c) => /\s/.test(c);
 
 /** Whether `text`, the first answer text after a reasoning/answer split, continues a thought that a literal
- * </think> broke off: true / false / null (not enough text yet). Rule v3, calibrated on 1,186 hand-labelled
- * transitions from real agent runs: 41/41 leaks (GLM 11, Qwen 30), 1 harmless false positive. */
+ * </think> broke off: true / false / null (not enough text yet). Rule v4, calibrated on 1,410 hand-labelled
+ * transitions from real agent runs: 45/45 leaks (GLM 11, Qwen 34), 1 harmless false positive. */
 function leakRule(reasoning, text) {
   if (!text.trim() || PARTIAL_TAG.test(text)) return null;
   const h = text.replace(LEAD_TAG, "");  // Qwen writes its usual §N§ right after the stray </think>
   if (!h || (h.length < 8 && END.startsWith(h))) return null;
   if ("`\"'".includes(h[0]) && h.length < 3 && !h.startsWith("```")) return null;
   const r = reasoning.trimEnd(), last = r.slice(-1);
-  const mid = !(last && ".!?".includes(last)) || r.endsWith("..") || r.endsWith("…");
+  const fenceOpen = (reasoning.split("```").length - 1) % 2 === 1;  // the split came inside a code block
+  const mid = !(last && ".!?".includes(last)) || r.endsWith("..") || r.endsWith("…") || fenceOpen;
   if (h.startsWith(END)) return true;
   const c = h[0];
   if ("`\"'".includes(c)) {
-    if (h.startsWith("```")) return false;  // a fence starts a fresh answer
-    const n1 = h.slice(1, 2), n2 = h.slice(2, 3);  // closing delimiter: followed by the end, space, or punct + space
-    return n1 === "" || isSpace(n1) || (".,;:!?)]|".includes(n1) && (n2 === "" || isSpace(n2)));
+    if (h.startsWith("```")) return fenceOpen;  // a fence closes the reasoning's open block, or starts a fresh answer
+    return /^[`"'][.,;:!?)\]|]*(\s|$)/.test(h);  // closing: then punctuation (if any), then space or the end
   }
   if (")];,".includes(c)) return true;
   return (isLower(c) || ".:=(?!<—–".includes(c)) && mid;
