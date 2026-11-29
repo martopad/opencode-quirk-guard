@@ -24,6 +24,10 @@
 //             it replaces leak_cap_chars. OFF by default (add "budget" to a model's features); experimental: a cut
 //             did not shorten a long planning phase in live runs. A cut is made only when its steer can follow (at most
 //             max_steers_in_a_row in a row, never for hidden agents): a cut without a steer would end the run.
+//   loop      An announce loop: the model writes short phrases ("Let me run it. Run. Executing. Run. ...") and never
+//             makes the tool call (DS41: 2 of 10 seeds ran to the output limit, 4 more repeated 140-645 times before they
+//             called). Detector ported from our server-side guard (content_modal_count 8, content_short_run 16, two
+//             consecutive hits): the stream is cut and the model steered. OFF unless listed in a model's features.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -73,7 +77,7 @@ const DEFAULTS = {
   log_dir: null,  // default ~/.local/share/opencode-quirk-guard
   // first match on the model id wins (case-insensitive regex)
   models: [
-    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "log"] },  // DS41 (experimental/ds41): see the README
+    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: ".", features: ["repeat", "log"] },
@@ -112,6 +116,9 @@ const DEFAULTS = {
       "thinking for it short.",
     budget_again: "Note from the serving layer: your thinking ran past the budget again. Make one tool call now, " +
       "with little or no further thinking, or give your answer from what you have and say what is still unresolved.",
+    loop: "Note from the serving layer: your last reply was stuck repeating short announcements (\"Let me run it.\", " +
+      "\"Run.\") without doing the step, so it was stopped. Do not announce it again. If a tool call is the next step, " +
+      "make it now, using the tool-call format; otherwise give your answer in plain sentences.",
     malformed: "Note from the serving layer: your last tool call was malformed (it had no tool name) and was " +
       "dropped. Make the call again, using the tool-call format, or give your answer.",
     repeat_note: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
@@ -206,6 +213,49 @@ function closesThinking(before, after) {
 
 const blank = (s) => !s.replace(/§\d+[a-z]?§/g, "").trim();
 
+// ------------------------------------------------------------------------------------------------ announce loop
+
+const SEG_SPLIT = /(?<=[.!?])\s+|\n+/;
+const normSeg = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}_\s]/gu, " ").split(/\s+/).filter(Boolean).join(" ");
+
+/** The guard's mode A content detector (ds41-guard detect.ContentLoopDetector), thresholds as there: over the last 48
+ * prose segments, one short segment (5 words or fewer) 8 times, or a run of 16 short segments that cycles through fewer
+ * than half as many phrases; two checks in a row. Code fences, table rows and segments without letters are skipped. */
+class ContentLoop {
+  constructor(o = {}) {
+    this.o = { window: 48, modal: 8, run: 16, shortWords: 5, runUnique: 0.5, ...o };
+    this.buf = ""; this.segs = []; this.fence = false; this.hits = 0; this.fired = false;
+  }
+  feed(text) {
+    if (this.fired) return true;
+    this.buf += text;
+    const parts = this.buf.split(SEG_SPLIT);
+    this.buf = parts.pop() ?? "";
+    for (const p of parts) { this._seg(p); if (this.fired) break; }
+    return this.fired;
+  }
+  _seg(raw) {
+    const t = raw.trim();
+    if (!t) return;
+    if (t.startsWith("```")) { this.fence = !this.fence; return; }
+    if (this.fence || t.startsWith("|")) return;
+    const n = normSeg(t);
+    if (!n || !/[a-z]/.test(n)) return;
+    this.segs.push([n, n.split(" ").length <= this.o.shortWords]);
+    if (this._check()) { if (++this.hits >= 2) this.fired = true; } else this.hits = 0;
+  }
+  _check() {
+    const win = this.segs.slice(-this.o.window);
+    const counts = new Map();
+    let top = 0;
+    for (const [n, sh] of win) if (sh) { const c = (counts.get(n) ?? 0) + 1; counts.set(n, c); if (c > top) top = c; }
+    if (top >= this.o.modal) return true;
+    const run = [];
+    for (let i = win.length - 1; i >= 0 && win[i][1]; i--) run.push(win[i][0]);
+    return run.length >= this.o.run && new Set(run).size / run.length < this.o.runUnique;
+  }
+}
+
 // --------------------------------------------------------------------------------------------- stream repair
 
 /** An OpenAI-compatible SSE stream transformer. push(text) and end() return a list of items in output order:
@@ -213,13 +263,14 @@ const blank = (s) => !s.replace(/§\d+[a-z]?§/g, "").trim();
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, loop: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
     this.rfield = "reasoning_content"; this.tpl = null;
     this.finish = null; this.cut = false; this.cutReason = null; this.done = false;
     this.events = [];
+    this.cl = null;
   }
   push(text) {
     const out = [];
@@ -280,6 +331,7 @@ class StreamRepair {
       else { changed = true; this._answer(c, cOut); }
     }
     if (c && !this.cut) this._budgetCut();
+    if (c && !this.cut) this._loopCut(c);
     if (this.cut) {  // nothing after the cut point is forwarded
       if (r) out.push(this._chunk({ [this.rfield]: r }));
       for (const [k, x] of cOut) out.push(this._chunk(k === "c" ? { content: x } : { [this.rfield]: x }));
@@ -408,6 +460,13 @@ class StreamRepair {
     if (this.o.steerOk) return true;
     if (!this._noSteer) { this._noSteer = true; this.events.push({ mode, action: "not cut", why: "no steer left", chars }); }
     return false;
+  }
+  _loopCut(c) {
+    if (!this.o.loop || this.cut || this.calls > 0 || this.phase !== "answer") return;
+    this.cl ??= new ContentLoop();
+    if (!this.cl.feed(c) || !this._mayCut("loop", this.content.length)) return;
+    this.cut = true; this.cutReason = "loop";
+    this.events.push({ mode: "loop", action: "cut", chars: this.content.length, segments: this.cl.segs.length });
   }
   _budgetCut() {
     if (this.cut || !this.o.budget || !this.o.hasTools || this.calls > 0) return false;
@@ -617,7 +676,7 @@ const plugin = {
         if (!rule) return;
         const f = rule.features;
         if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
-        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"),
+        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
@@ -714,6 +773,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair,
+plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;

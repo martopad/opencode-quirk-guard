@@ -69,7 +69,7 @@ tokens of the DS41 GGUF vocabulary, plus the bare `｜DSML｜` marker; `tools/ge
 GGUF header), `leak`, `empty` and `repeat`. DS41's engine also reads the *text* `</think>` and `<｜DSML｜ calls` as
 structure, which is why the escape covers them. Not moved, because they need the server: the token-level continuation
 after a budget cut, the forced tool-call opener, and the sampling and seed policy. A model rule can set its own
-`budget_chars` (budget stays off unless listed). A turn that ends inside leaked thinking is now steered once (all
+`budget_chars` (budget stays off unless listed). Add `loop` for the announce loop ("Let me run it. Run. Executing. Run. ..." with no tool call): the guard's content detector, ported with its thresholds, cuts the stream and steers once. DS41 raw, 10 sampled seeds: 2 ran to the output limit, 4 more repeated 140-645 times before calling; replayed, it fires on all 10 and on none of 385 real answers and reports. A turn that ends inside leaked thinking is now steered once (all
 families): the half-finished thought shown as the answer would otherwise end an unattended run.
 
 Replay of the guard's 155 captured leak turns (2026-11-24 to 27) through the plugin's leak rule: in 90 of the 92

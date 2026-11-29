@@ -193,3 +193,27 @@ test("no cut without a steer: with steerOk false nothing is cut, the turn runs o
   assert.deepEqual(rb.actions, []);
   assert.deepEqual(b.events.filter((e) => e.action === "not cut").map((e) => e.mode), ["leak"]);
 });
+
+// ---- announce loop (the `loop` feature; detector ported from the server-side guard)
+const ANNOUNCE = "Activated the new release. Let me verify the fix.\n\n" + "Let me run it.\n\nRun.\n\nExecuting.\n\nNow.\n\n".repeat(12);
+
+test("loop: the detector fires on cycling announcements, not on unique short items, code or long prose", () => {
+  const fire = (t) => { const d = new I.ContentLoop(); for (let i = 0; i < t.length; i += 37) if (d.feed(t.slice(i, i + 37))) return true; return false; };
+  assert.equal(fire(ANNOUNCE), true);
+  assert.equal(fire(Array.from({ length: 40 }, (_, i) => `Item ${"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"[i]}${i}.`).join("\n\n")), false);  // a checklist of unique short items
+  assert.equal(fire("```\n" + "Run.\n".repeat(40) + "```\n"), false);  // code is not prose
+  assert.equal(fire("The release is active and the vendor rule now resolves to deepseek, so the review chain keeps its reviewer.\n\n".repeat(3)), false);
+});
+
+test("loop: the stream is cut with a loop steer; not without the feature, after a call, or when the steer cannot follow", () => {
+  const input = C("Activated the release.\n\n") + [...ANNOUNCE.matchAll(/[^\n]+\n\n/g)].map((m) => C(m[0])).join("") + F("stop");
+  const reasons = (o) => run(SR(o), input).actions.map((x) => x.reason).filter(Boolean);
+  assert.deepEqual(reasons({ loop: true }), ["loop"]);
+  assert.deepEqual(reasons({ loop: false }), []);
+  assert.deepEqual(reasons({ loop: true, steerOk: false }), []);
+  const o = run(SR({ loop: true }), input);
+  assert.ok(o.actions.some((x) => x.type === "cut"));
+  assert.ok(o.text.length < input.length / 2);  // what follows the detection point is not forwarded
+  const afterCall = call(0, "call_1", "bash", '{"command":"ls"}') + input;
+  assert.deepEqual(run(SR({ loop: true }), afterCall).actions.map((x) => x.reason).filter(Boolean), []);
+});
