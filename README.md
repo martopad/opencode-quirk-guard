@@ -62,6 +62,20 @@ earlier thinking in the history, planned again for another ~64K characters (84% 
 such steps). So the plugin cuts a runaway only when you ask it to, and the better lever in our setup is probably the
 reasoning effort. Replaying the recorded steps is the way to try other thresholds.
 
+## DeepSeek-V4.1-Flash (branch `experimental/ds41`)
+
+A `deepseek` family and rule move part of the server-side ds41-guard into the harness: `escape` (the 58 `<...>`
+tokens of the DS41 GGUF vocabulary, plus the bare `｜DSML｜` marker; `tools/gen_escape_list_gguf.py` reads them from the
+GGUF header), `leak`, `empty` and `repeat`. DS41's engine also reads the *text* `</think>` and `<｜DSML｜ calls` as
+structure, which is why the escape covers them. Not moved, because they need the server: the token-level continuation
+after a budget cut, the forced tool-call opener, and the sampling and seed policy. A model rule can set its own
+`budget_chars` (budget stays off unless listed). A turn that ends inside leaked thinking is now steered once (all
+families): the half-finished thought shown as the answer would otherwise end an unattended run.
+
+Replay of the guard's 155 captured leak turns (2026-11-24 to 27) through the plugin's leak rule: in 90 of the 92
+turns where the model closed its own thought, the answer matches the guard's repair; in the other 63 the turn ended
+inside the leak, which the guard continued server-side and the plugin can only show and steer.
+
 ## Install
 
 ```sh

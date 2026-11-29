@@ -506,7 +506,7 @@ function resolveModel(cfg, model) {
   const id = String(model?.id ?? "");
   for (const r of cfg.models ?? []) {
     try {
-      if (new RegExp(r.match, "i").test(id)) return { family: r.family ?? null, features: new Set(r.features ?? []) };
+      if (new RegExp(r.match, "i").test(id)) return { family: r.family ?? null, features: new Set(r.features ?? []), budget_chars: r.budget_chars ?? null };
     } catch {}
   }
   return null;
@@ -619,7 +619,7 @@ const plugin = {
         if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
         const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
-                                      budget: f.has("budget") ? cfg.budget_chars : 0,
+                                      budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
         const reader = d.response.body.getReader(), dec = new TextDecoder(), enc = new TextEncoder();
         let finished = false, bypass = false;
