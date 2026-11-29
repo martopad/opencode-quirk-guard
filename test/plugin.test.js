@@ -26,7 +26,7 @@ async function host(models = {}) {
   await plugin.setup(ctx);
   return { hooks, steers };
 }
-const GLM = { id: "glm-5.3-flash-tp2", providerID: "m5" }, DS = { id: "deepseek-v4.1-flash-tp2", providerID: "m5" };
+const GLM = { id: "glm-5.3-flash-tp2", providerID: "m5" }, DS = { id: "deepseek-v4.1-flash-tp2", providerID: "m5" }, OTHER = { id: "llama-3", providerID: "m5" };
 
 test("context: tool output and user text escaped, assistant text normalised, one note", async () => {
   const { hooks } = await host();
@@ -51,14 +51,18 @@ test("context: tool output and user text escaped, assistant text normalised, one
   assert.ok(!JSON.stringify(d).includes(ZW + ZW));
 });
 
-test("tool input unescaped for GLM, untouched for DeepSeek; repeat blocks throw", async () => {
-  const { hooks } = await host({ g: GLM, d: DS });
+test("tool input unescaped for GLM and DeepSeek, untouched for other models; repeat blocks throw", async () => {
+  const { hooks } = await host({ g: GLM, d: OTHER });
   const a = { tool: "write", sessionID: "g", input: { content: "x <" + ZW + "/think> y" } };
   await hooks["t:execute.before"](a);
   assert.equal(a.input.content, "x </think> y");
   const b = { tool: "write", sessionID: "d", input: { content: "x <" + ZW + "/think> y" } };
   await hooks["t:execute.before"](b);
   assert.equal(b.input.content, "x <" + ZW + "/think> y");
+  const { hooks: h2 } = await host({ s: DS });
+  const e = { tool: "write", sessionID: "s", input: { content: "<｜" + ZW + "DSML｜ calls> x <" + ZW + "｜User｜>" } };
+  await h2["t:execute.before"](e);
+  assert.equal(e.input.content, "<｜DSML｜ calls> x <｜User｜>");
   for (let i = 0; i < 2; i++) {
     const c = { tool: "read", sessionID: "g", input: { p: 1 } };
     await hooks["t:execute.before"](c);

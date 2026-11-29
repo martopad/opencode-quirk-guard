@@ -43,6 +43,15 @@ test("an unclosed leak at a stop is shown as the answer too (nothing hidden)", (
   assert.ok(sr.events[0].reshown > 0);
 });
 
+test("a turn that ends inside leaked thinking is steered; not when the steer cannot follow, nor after a tool call", () => {
+  const input = R("the tag `") + C("` ends the thinking, so the model") + C(" keeps going here") + F("stop") + DONE;
+  assert.deepEqual(run(SR(), input).actions, [{ type: "steer", reason: "runaway" }]);
+  assert.deepEqual(run(SR({ steerOk: false }), input).actions, []);
+  assert.deepEqual(run(SR({ hasTools: false }), input).actions, []);
+  const withCall = R("write `") + C("` into the file") + call(0, "call_1", "write", '{"path":"a"}') + F("tool_calls");
+  assert.deepEqual(run(SR(), withCall).actions, []);
+});
+
 test("a leak that ends in a tool call stays reasoning; the call passes", () => {
   const input = R("write `") + C("` into the file") + call(0, "call_1", "write", '{"path":"a"}') + F("tool_calls");
   const o = parse(run(SR(), input).text);
@@ -159,7 +168,7 @@ test("budget: leaked thinking counts; the leak cap guards only when there is no 
   const b = SR({ budget: 0, cap: 200 });  // without a budget the leak cap guards
   assert.deepEqual(run(b, leak + F("stop")).actions.map((x) => x.reason).filter(Boolean), ["runaway"]);
   const c = SR({ budget: 100000, cap: 200 });  // with a budget the cap is not used: the leak runs on to the budget
-  assert.deepEqual(run(c, leak + F("stop")).actions, []);
+  assert.deepEqual(run(c, leak + F("stop")).actions, [{ type: "steer", reason: "runaway" }]);  // it ended inside the leak: steered
 });
 
 test("budget: visible text counts while no tool call has happened (a leak the rule missed)", () => {

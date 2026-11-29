@@ -38,7 +38,8 @@ const VERSION = "0.2.0";
 const ZW = "​";
 const END = "</think>";
 
-// generated with tools/gen_escape_list.py from each model's tokenizer.json (2026-11-28)
+// glm, qwen: tools/gen_escape_list.py from the tokenizer.json (2026-11-28); deepseek: tools/gen_escape_list_gguf.py from
+// the DS41 GGUF header (2026-11-29). DS41's engine also reads the TEXT <think>, </think> and <｜DSML｜ calls as structure.
 const FAMILIES = {
   glm: ["<|begin_of_transcription|>", "<|end_of_transcription|>", "<|begin_of_audio|>", "<|begin_of_image|>",
     "<|begin_of_video|>", "</tool_response>", "<|begin_of_box|>", "<|end_of_audio|>", "<|end_of_image|>",
@@ -52,8 +53,19 @@ const FAMILIES = {
     "<|audio_pad|>", "<|box_start|>", "<|endoftext|>", "<|image_pad|>", "<|repo_name|>", "<|video_pad|>",
     "</tool_call>", "<|file_sep|>", "<|im_start|>", "<|quad_end|>", "<tool_call>", "<|box_end|>", "<|fim_pad|>",
     "<|im_end|>", "<tts_pad>", "</think>", "<think>"],
+  deepseek: ["<｜begin▁of▁file▁name｜>", "<｜begin▁of▁repo▁name｜>", "<｜tool▁outputs▁begin｜>", "<｜begin▁of▁sentence｜>",
+    "<｜tool▁output▁begin｜>", "<｜end▁of▁file▁name｜>", "<｜end▁of▁repo▁name｜>", "<｜tool▁calls▁begin｜>",
+    "<｜tool▁outputs▁end｜>", "<｜end▁of▁sentence｜>", "<｜latest_reminder｜>", "<｜tool▁call▁begin｜>",
+    "<｜tool▁output▁end｜>", "<｜deepseek_image｜>", "<｜rl_image_start｜>", "<｜tool▁calls▁end｜>",
+    "<｜begin▁of▁file｜>", "<｜extracted_url｜>", "<｜tool▁call▁end｜>", "<｜end_of_query｜>", "<｜rl_image_pad｜>",
+    "<｜search▁begin｜>", "<｜end▁of▁file｜>", "<｜search▁end｜>", "<｜Assistant｜>", "<｜authority｜>", "<｜begin▁sys｜>",
+    "<｜fim▁begin｜>", "<｜political｜>", "<｜/polygon｜>", "<｜fim▁hole｜>", "<｜read_url｜>", "<｜tool▁sep｜>",
+    "<｜end▁sys｜>", "<｜fim▁end｜>", "<｜polygon｜>", "<｜/point｜>", "<｜System｜>", "<｜action｜>", "<｜answer｜>",
+    "<｜domain｜>", "<｜entity｜>", "<｜safety｜>", "<｜search｜>", "<｜point｜>", "<｜query｜>", "<｜title｜>", "<｜▁pad▁｜>",
+    "</think>", "<｜/box｜>", "<｜/ref｜>", "<｜User｜>", "<｜task｜>", "<think>", "<|EOT|>", "<｜box｜>", "<｜ref｜>",
+    "｜DSML｜"],
 };
-const EXAMPLES = { glm: ["<think>", "</think>", "<tool_call>", "<|user|>"], qwen: ["<think>", "</think>", "<tool_call>", "<|im_start|>"] };
+const EXAMPLES = { deepseek: ["<think>", "</think>", "<｜User｜>", "｜DSML｜"], glm: ["<think>", "</think>", "<tool_call>", "<|user|>"], qwen: ["<think>", "</think>", "<tool_call>", "<|im_start|>"] };
 const ALL = ["escape", "leak", "empty", "toolcall", "repeat", "log"];
 
 const DEFAULTS = {
@@ -61,7 +73,7 @@ const DEFAULTS = {
   log_dir: null,  // default ~/.local/share/opencode-quirk-guard
   // first match on the model id wins (case-insensitive regex)
   models: [
-    { match: "deepseek", features: ["log"] },  // DeepSeek V4.1: its quirks are handled server-side in our setup
+    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: ".", features: ["repeat", "log"] },
@@ -311,6 +323,8 @@ class StreamRepair {
         frOut = "stop"; changed = true; steer = "malformed";
       } else if (fr === "stop" && this.o.empty && this.o.hasTools && this.calls === 0 && blank(this.content)) {
         steer = "empty";
+      } else if (fr === "stop" && this.o.hasTools && this.o.steerOk && this.calls === 0 && this.openLeak) {
+        steer = "runaway";  // the turn ended inside leaked thinking: the answer shown is a half-finished thought
       }
       this.finish = frOut;
     }
@@ -411,6 +425,7 @@ class StreamRepair {
     // the stream finished inside leaked thinking: show it as the answer too, so nothing can be hidden
     if (this.calls === 0 && this.routed.trim()) {
       if (ev) ev.reshown = this.routed.length;
+      this.openLeak = true;
       this.content += this.routed; o.push(["c", this.routed]);
     }
   }
