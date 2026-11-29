@@ -76,6 +76,8 @@ Replay of the guard's 155 captured leak turns (2026-11-24 to 27) through the plu
 turns where the model closed its own thought, the answer matches the guard's repair; in the other 63 the turn ended
 inside the leak, which the guard continued server-side and the plugin can only show and steer.
 
+`announce` (on for DeepSeek): a turn that ends with `stop`, no tool call and a short text (300 characters or fewer) whose last sentence looks forward ("Writing the doc now.", "Now I'll write the doc, then verify it.") is steered once or twice in a row (`announce_max_steers`, reset by the next tool call) with a note to make the call. Questions, offers to the user ("say the word and I'll ...") and waiting on a helper are not announcements. In DS41 doc-writing runs 5 of 10 ended this way. Replayed on 489 recorded endings (299 run finals, 190 guard captures): it fires on 6 and all 6 are genuine announce-and-stop endings; on the other 483 it does not fire. This is not the guard's mode A (a loop, which `loop` covers): the guard does not handle it either.
+
 ## Install
 
 ```sh

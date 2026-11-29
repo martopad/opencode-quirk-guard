@@ -217,3 +217,21 @@ test("loop: the stream is cut with a loop steer; not without the feature, after 
   const afterCall = call(0, "call_1", "bash", '{"command":"ls"}') + input;
   assert.deepEqual(run(SR({ loop: true }), afterCall).actions.map((x) => x.reason).filter(Boolean), []);
 });
+
+test("announce-and-stop: a short announcement with no call is steered; answers, offers and questions are not", () => {
+  const A = (t, o = {}) => run(SR({ announce: true, ...o }), R("x.") + C(t) + F("stop") + DONE).actions.map((a) => a.reason);
+  for (const t of ["Writing the doc now.", "§30§ Now I'll write the doc, then verify it byte for byte.",
+    "The markers are built from one constant, so the doc will quote the exact source fragments.", "Confirming the return values with a read-only run."])
+    assert.deepEqual(A(t), ["announce"], t);
+  for (const t of ["Done — 97 tests pass.", "Say the word and I'll implement it.", "If you want, I'll write the doc next.", "Should I write the doc now?",
+    "The sub-agent is running; I'll summarize when it reports back.", "Let me know if you want it changed.",
+    "Wrote `docs/chat-format.md`. It covers the render order and the escaping, and I verified the example against the renderer."])
+    assert.deepEqual(A(t), [], t);
+  assert.deepEqual(A("Writing the doc now.", { announce: false }), []);
+  assert.deepEqual(A("Writing the doc now.", { hasTools: false }), []);
+  assert.deepEqual(A("Writing the doc now.", { steerOk: false }), []);
+  assert.deepEqual(A("Writing the doc now. " + "More text. ".repeat(40)), [], "a long text is an answer, not an announcement");
+  assert.deepEqual(run(SR({ announce: true }), R("x.") + C("Writing the doc now.") + call(0, "c", "write", "{}") + F("tool_calls")).actions, []);
+  const sr = SR({ announce: true }); run(sr, R("x.") + C("Writing the doc now.") + F("stop"));
+  assert.equal(sr.events.some((e) => e.mode === "announce" && e.action === "steer"), true);
+});

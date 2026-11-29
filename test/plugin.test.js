@@ -195,3 +195,23 @@ test("the budget is off by default: with the default features a long step is not
   assert.ok(o.reasoning.length > 600);
   writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
 });
+
+test("http.response: announce-and-stop on DeepSeek is steered, capped in a row, and the cap resets after a tool call", async () => {
+  const { hooks, steers } = await host();
+  await hooks["s:context"]({ sessionID: "a1", model: DS, agent: "build", tools: {}, system: [], messages: [] });
+  const turn = async (body) => {
+    const d = { sessionID: "a1", kind: "primary", model: DS, response: new Response(body, { headers: { "content-type": "text/event-stream" } }) };
+    await hooks["s:http.response"](d); await d.response.text();
+  };
+  const ann = R("x.") + C("Writing the doc now.") + F("stop") + DONE;
+  await turn(ann); await turn(ann); await turn(ann);
+  assert.equal(steers.length, 2, "announce_max_steers = 2 in a row");
+  assert.match(steers[0].text, /ended on an announcement/);
+  assert.match(steers[1].text, /announcement without a tool call again/);
+  await turn(R("x.") + C("") + `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write","arguments":"{}"}}]},"finish_reason":null}]}\n\n` + F("tool_calls") + DONE);
+  await turn(ann);
+  assert.equal(steers.length, 3, "a tool call resets the count");
+  const logs = readdirSync(join(tmp, "log")).flatMap((f) => readFileSync(join(tmp, "log", f), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  assert.ok(logs.some((l) => l.type === "intervention" && l.mode === "announce" && l.session === "a1"));
+  assert.ok(logs.some((l) => l.type === "intervention" && l.reason === "announce" && l.action === "skipped" && l.why === "announce_max_steers"));
+});

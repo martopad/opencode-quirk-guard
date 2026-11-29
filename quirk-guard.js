@@ -77,7 +77,7 @@ const DEFAULTS = {
   log_dir: null,  // default ~/.local/share/opencode-quirk-guard
   // first match on the model id wins (case-insensitive regex)
   models: [
-    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "log"] },  // DS41 (experimental/ds41): see the README
+    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: ".", features: ["repeat", "log"] },
@@ -92,6 +92,7 @@ const DEFAULTS = {
   // planning phase: each steered step planned again (see the README)
   budget_chars: 64000,
   empty_max_steers: 2,
+  announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
   repeat_escalate_after: 2,
@@ -107,6 +108,11 @@ const DEFAULTS = {
       "now: if a tool call is the next step, make it, using the tool-call format; otherwise give your answer.",
     empty_again: "Note from the serving layer: your reply was empty again. Give your answer now, in text, from " +
       "what you have, and say what is still unresolved.",
+    announce: "Note from the serving layer: your last reply ended on an announcement (\"Writing the doc now.\") without " +
+      "a tool call, so nothing was done and the turn ended. Do the step now: make the tool call, using the tool-call " +
+      "format, with no text before it. If you are finished, give your answer instead.",
+    announce_again: "Note from the serving layer: your reply ended on an announcement without a tool call again. Make the " +
+      "tool call now, or give your answer from what you have and say what is still unresolved.",
     runaway: "Note from the serving layer: your thinking ended early because you wrote a literal closing think " +
       "tag, and you went on thinking in your visible reply. Stop thinking now: make the tool call you need, or " +
       "give your answer.",
@@ -256,6 +262,30 @@ class ContentLoop {
   }
 }
 
+// ------------------------------------------------------------------------------------- announce-and-stop
+
+const A_ACT = "(?:write|writing|create|creating|run|running|read|reading|check|checking|open|opening|edit|editing|add|adding|update|updating|fix|fixing|implement|implementing|verify|verifying|inspect|inspecting|look|looking|search|searching|grep|apply|applying|build|building|test|testing|render|rendering|compare|comparing|fetch|start|starting|do|doing|make|making|call|calling|use|using|view|viewing|examine|examining|trace|tracing|confirm|confirming|generate|generating)";
+const A_FUT = new RegExp(
+  "\\b(?:now|next|then|first)\\b[^.!?\\n]*\\b(?:i'll|i will|let me|let's|i am going to|i'm going to|i need to|i should)\\b" +
+  "|\\b(?:i'll|i will|let me|let's|i am going to|i'm going to)\\s+(?!know\\b)" + A_ACT + "\\b" +
+  "|^\\s*(?:" + A_ACT.slice(3, -1).split("|").filter((x) => x.endsWith("ing")).join("|") + ")\\b", "i");
+const A_GER = new RegExp("(?:^|[.!?\\n]\\s*)(?:" + A_ACT.slice(3, -1).split("|").filter((x) => x.endsWith("ing")).join("|") + ")\\b[^.!?\\n]*[.:]?\\s*$", "i");
+const A_WILL = /\b(?:so|then|next|now)\b[^.!?\n]*\bwill\b/i;
+// waiting on a helper, or offering the user a next step: a legitimate place to stop
+const A_OK = /let me know|let us know|will report back|reports? back|when it returns|if you (?:want|like|prefer|can|need)|say the word|\bpaste\b|want me to|should i\b|shall i\b|would you/i;
+
+/** True when a turn that ended with no tool call ends on an announcement of a step the model did not take, e.g.
+ * "Writing the doc now." Short texts only (an answer is longer; offers to the user are excluded). Replayed on
+ * 489 recorded endings: all 6 genuine announce-and-stop endings, 0 of the other 483 (see the README). */
+function looksLikeAnnouncement(text, maxChars = 300) {
+  const t = String(text ?? "").replace(/§\d+[a-z]?§\s*/g, "").trim();
+  if (!t || t.length > maxChars || t.endsWith("?")) return false;
+  const parts = t.split(/(?<=[.!?:])\s+|\n+/).filter((x) => x.trim());
+  const last = parts[parts.length - 1] ?? "";
+  if (A_OK.test(last)) return false;
+  return A_FUT.test(last) || A_GER.test(last) || A_WILL.test(last);
+}
+
 // --------------------------------------------------------------------------------------------- stream repair
 
 /** An OpenAI-compatible SSE stream transformer. push(text) and end() return a list of items in output order:
@@ -263,7 +293,7 @@ class ContentLoop {
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, loop: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, loop: false, announce: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
@@ -377,6 +407,9 @@ class StreamRepair {
         steer = "empty";
       } else if (fr === "stop" && this.o.hasTools && this.o.steerOk && this.calls === 0 && this.openLeak) {
         steer = "runaway";  // the turn ended inside leaked thinking: the answer shown is a half-finished thought
+      } else if (fr === "stop" && this.o.announce && this.o.hasTools && this.o.steerOk && this.calls === 0 && looksLikeAnnouncement(this.content)) {
+        steer = "announce";  // the turn ended on "Writing the doc now." with no call: the run would stop there
+        this.events.push({ mode: "announce", action: "steer", chars: this.content.length });
       }
       this.finish = frOut;
     }
@@ -629,6 +662,11 @@ const plugin = {
         if (s.empties > cfg.empty_max_steers) return log({ ...rec, action: "skipped", why: "empty_max_steers" });
         if (s.empties > 1) text = cfg.texts.empty_again;
       }
+      if (reason === "announce") {
+        s.announces = (s.announces ?? 0) + 1;
+        if (s.announces > cfg.announce_max_steers) return log({ ...rec, action: "skipped", why: "announce_max_steers" });
+        if (s.announces > 1) text = cfg.texts.announce_again;
+      }
       s.steers++;
       try {
         await session.synthetic({ sessionID: sid, id: ascendingId(), text, delivery: "steer" });
@@ -675,8 +713,8 @@ const plugin = {
         const rule = s.rule ?? resolveModel(cfg, d.model);
         if (!rule) return;
         const f = rule.features;
-        if (!["leak", "empty", "toolcall", "log"].some((x) => f.has(x))) return;
-        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"),
+        if (!["leak", "empty", "toolcall", "announce", "log"].some((x) => f.has(x))) return;
+        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), announce: f.has("announce"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
@@ -690,6 +728,7 @@ const plugin = {
                 answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
                 leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass });
           if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; }
+          if (sr.calls > 0) s.announces = 0;
         };
         const emit = async (items, ctrl) => {
           let n = 0;
@@ -773,6 +812,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair,
+plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;
