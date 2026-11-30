@@ -71,6 +71,13 @@ test("tool input unescaped for GLM and DeepSeek, untouched for other models; rep
   await assert.rejects(hooks["t:execute.before"]({ tool: "read", sessionID: "g", input: { p: 1 } }), /identical/);
 });
 
+test("tool input: a stray zero-width space inside </tool_call> (not a DeepSeek control token) is removed and logged", async () => {
+  const { hooks: h2 } = await host({ s: DS });
+  const e = { tool: "write", sessionID: "s", input: { content: 'CALL_CLOSE = "</' + ZW + 'tool_call>" and <' + ZW + 'tool_call>' } };
+  await h2["t:execute.before"](e);
+  assert.equal(e.input.content, 'CALL_CLOSE = "</tool_call>" and <tool_call>');
+});
+
 test("http.response: an empty answer is steered once with an ascending id, and logged", async () => {
   const { hooks, steers } = await host();
   await hooks["s:context"]({ sessionID: "e1", model: GLM, agent: "build", tools: {}, system: [], messages: [] });
@@ -214,4 +221,71 @@ test("http.response: announce-and-stop on DeepSeek is steered, capped in a row, 
   const logs = readdirSync(join(tmp, "log")).flatMap((f) => readFileSync(join(tmp, "log", f), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
   assert.ok(logs.some((l) => l.type === "intervention" && l.mode === "announce" && l.session === "a1"));
   assert.ok(logs.some((l) => l.type === "intervention" && l.reason === "announce" && l.action === "skipped" && l.why === "announce_max_steers"));
+});
+
+// ---------------------------------------------------------------------------------------------------- wrapup (2026-11-30)
+const CFG = (extra) => writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log"), ...extra }));
+const WRAP = { models: [{ match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "wrapup", "log"] }, { match: ".", features: ["log"] }] };
+async function calls(hooks, sid, tools) {
+  let i = 0;
+  for (const t of tools) {
+    const c = { tool: t, sessionID: sid, input: { n: i++ } };  // distinct inputs: the repeat guard stays quiet
+    await hooks["t:execute.before"](c);
+    await hooks["t:execute.after"]({ ...c, status: "completed", result: { content: "r" + i } });
+  }
+}
+
+test("wrapup is off by default: 60 tool calls on DeepSeek steer nothing", async () => {
+  CFG({});
+  const { hooks, steers } = await host({ w0: DS });
+  await calls(hooks, "w0", Array(60).fill("read"));
+  assert.equal(steers.length, 0);
+});
+
+test("wrapup: one steer after 40 calls with no answer and no edit, with the count in the note; not again", async () => {
+  CFG(WRAP);
+  const { hooks, steers } = await host({ w1: DS });
+  await calls(hooks, "w1", Array(39).fill("shell"));
+  assert.equal(steers.length, 0);
+  await calls(hooks, "w1", ["read"]);
+  assert.equal(steers.length, 1);
+  assert.match(steers[0].text, /you have now made 40 tool calls in this task without giving an answer/);
+  assert.equal(steers[0].delivery, "steer");
+  await calls(hooks, "w1", Array(80).fill("shell"));
+  assert.equal(steers.length, 1);  // once per task
+  CFG({});
+});
+
+test("wrapup: a write or edit restarts the count, so a coding task that keeps editing is not steered", async () => {
+  CFG(WRAP);
+  const { hooks, steers } = await host({ w2: DS });
+  for (let k = 0; k < 5; k++) await calls(hooks, "w2", [...Array(30).fill("shell"), "edit"]);
+  assert.equal(steers.length, 0);
+  await calls(hooks, "w2", Array(40).fill("grep"));
+  assert.equal(steers.length, 1);
+  CFG({});
+});
+
+test("wrapup: an answer ends the task, the next task counts from zero and may be steered again", async () => {
+  CFG(WRAP);
+  const { hooks, steers } = await host({ w3: DS });
+  await hooks["s:context"]({ sessionID: "w3", model: DS, agent: "build", tools: {}, system: [], messages: [] });
+  await calls(hooks, "w3", Array(40).fill("read"));
+  assert.equal(steers.length, 1);
+  const d = { sessionID: "w3", kind: "primary", model: DS, response: new Response(R("done") + C("Findings: none.") + F("stop") + DONE, { headers: { "content-type": "text/event-stream" } }) };
+  await hooks["s:http.response"](d); await d.response.text();
+  await calls(hooks, "w3", Array(39).fill("read"));
+  assert.equal(steers.length, 1);
+  await calls(hooks, "w3", ["read"]);
+  assert.equal(steers.length, 2);
+  CFG({});
+});
+
+test("wrapup: never for hidden agents", async () => {
+  CFG(WRAP);
+  const { hooks, steers } = await host({ w4: DS });
+  await hooks["s:context"]({ sessionID: "w4", model: DS, agent: "magic-context-compactor", tools: {}, system: [], messages: [] });
+  await calls(hooks, "w4", Array(60).fill("read"));
+  assert.equal(steers.length, 0);
+  CFG({});
 });

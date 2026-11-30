@@ -1,6 +1,6 @@
 {
   "name": "opencode-quirk-guard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "opencode v2 plugin: harness-side workarounds for the quirks of locally served reasoning models (GLM-5.3-Flash, Qwen3.8)",
   "type": "module",
   "main": "quirk-guard.js",

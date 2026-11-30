@@ -38,7 +38,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const ZW = "​";
 const END = "</think>";
 
@@ -92,6 +92,12 @@ const DEFAULTS = {
   // planning phase: each steered step planned again (see the README)
   budget_chars: 64000,
   empty_max_steers: 2,
+  // wrapup (OFF by default; add "wrapup" to a model's features): after this many tool calls with no answer and no file
+  // written or edited, steer once to report what has been found. 2026-11-30: DS41 review runs named the planted bug
+  // after 3 minutes and ran 70-100 more tool calls (one never reported; see the README)
+  wrapup_steps: 40,
+  wrapup_max_steers: 1,    // per task (the count restarts after an answer)
+  wrapup_mutating: ["write", "edit", "patch", "apply_patch", "multiedit"],  // a call to one of these restarts the count
   announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
@@ -127,6 +133,10 @@ const DEFAULTS = {
       "make it now, using the tool-call format; otherwise give your answer in plain sentences.",
     malformed: "Note from the serving layer: your last tool call was malformed (it had no tool name) and was " +
       "dropped. Make the call again, using the tool-call format, or give your answer.",
+    wrapup: "Note from the serving layer: you have now made {n} tool calls in this task without giving an answer. If you " +
+      "have already found what the task asks for (for example the problems in a review), report it now: state each finding " +
+      "with file and line, and say plainly what you did not verify. Do not start new verification for its own sake. If the " +
+      "task still needs real work (edits, a test run), carry on.",
     repeat_note: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
       "returned identical results. Repeating them will not give new information. Use the results you already " +
       "have: either take a different action or give your final answer now.",
@@ -150,6 +160,18 @@ function makeEscaper(tokens) {
   const unesc = (s) => s.replace(unRe, (m) => m[0] + m.slice(2));
   // the model's own text is in "written" form (an escaped tag means the real one), so it is unescaped first
   return { esc, unesc, norm: (s) => esc(unesc(s)), tokens: toks };
+}
+
+/**
+ * Tool-input scrub (run 39, 2026-11-29): the model carries the "zero-width space after the first character" habit over
+ * to tag-like strings the escaper does not manage (DeepSeek: </tool_call> is no control token) and puts the space in
+ * another place (</​tool_call>), so unesc leaves it in the file. Any tag-shaped string in a tool input, <name>, </name>,
+ * <｜name｜>, loses every zero-width space. Applied after unesc, to tool inputs only: it is not part of the escape
+ * round trip, so unesc(esc(s)) === s is untouched.
+ */
+const TAGLIKE = new RegExp("<\\/?[^\\s<>]{1,60}>", "g");
+function stripStrayZw(s) {
+  return s.includes(ZW) ? s.replace(TAGLIKE, (m) => m.split(ZW).join("")) : s;
 }
 
 const SKIP_KEYS = new Set(["type", "id", "toolCallId", "toolName", "providerOptions", "providerMetadata", "callID", "mime", "url"]);
@@ -657,6 +679,11 @@ const plugin = {
         s.budgets = (s.budgets ?? 0) + 1;
         text = (s.budgets > 1 ? cfg.texts.budget_again : cfg.texts.budget).replace("{chars}", String(extra.chars ?? cfg.budget_chars));
       }
+      if (reason === "wrapup") {
+        s.wrapups = (s.wrapups ?? 0) + 1;
+        if (s.wrapups > cfg.wrapup_max_steers) return log({ ...rec, action: "skipped", why: "wrapup_max_steers" });
+        text = cfg.texts.wrapup.replace("{n}", String(extra.n ?? cfg.wrapup_steps));
+      }
       if (reason === "empty") {
         s.empties++;
         if (s.empties > cfg.empty_max_steers) return log({ ...rec, action: "skipped", why: "empty_max_steers" });
@@ -728,6 +755,7 @@ const plugin = {
                 answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
                 leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass });
           if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; }
+          if (sr.calls === 0 && !blank(sr.content)) { s.wcalls = 0; s.wrapups = 0; }  // an answer ends the task: wrapup counts again from zero
           if (sr.calls > 0) s.announces = 0;
         };
         const emit = async (items, ctrl) => {
@@ -784,8 +812,12 @@ const plugin = {
             if (e && e.tokens.length) {
               const before = JSON.stringify(d.input);
               d.input = deep(d.input, e.unesc);
-              if (before !== JSON.stringify(d.input) && rule.features.has("log"))
+              const mid = JSON.stringify(d.input);
+              if (before !== mid && rule.features.has("log"))
                 log({ type: "intervention", mode: "escape", action: "unescaped tool input", session: d.sessionID, tool: d.tool });
+              d.input = deep(d.input, stripStrayZw);
+              if (mid !== JSON.stringify(d.input) && rule.features.has("log"))
+                log({ type: "intervention", mode: "escape", action: "stray zero-width space removed from tag-like string", session: d.sessionID, tool: d.tool });
             }
           }
           if (rule.features.has("repeat")) {
@@ -801,9 +833,17 @@ const plugin = {
       await tool.hook("execute.after", async (d) => {
         try {
           const rule = await ruleFor(d.sessionID);
-          if (!rule?.features.has("repeat")) return;
-          const c = d.result?.content;
-          repeat.after(d.sessionID, d.tool, typeof c === "string" ? c : c ?? d.status ?? null);
+          if (!rule) return;
+          if (rule.features.has("repeat")) {
+            const c = d.result?.content;
+            repeat.after(d.sessionID, d.tool, typeof c === "string" ? c : c ?? d.status ?? null);
+          }
+          if (rule.features.has("wrapup")) {
+            const s = S(d.sessionID);
+            if ((cfg.wrapup_mutating ?? []).includes(d.tool)) s.wcalls = 0;
+            else s.wcalls = (s.wcalls ?? 0) + 1;
+            if (s.wcalls >= cfg.wrapup_steps && (s.wrapups ?? 0) < cfg.wrapup_max_steers) await steer(d.sessionID, "wrapup", { n: s.wcalls });
+          }
         } catch (err) { log({ type: "error", hook: "execute.after", error: String(err?.stack ?? err).slice(0, 600) }); }
       });
     }
@@ -812,6 +852,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
+plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;

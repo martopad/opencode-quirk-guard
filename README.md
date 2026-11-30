@@ -36,6 +36,7 @@ A harness can fix these without touching the server.
 | `empty` | A turn with no text and no tool call (while tools were offered) gets a steer to continue, at most `empty_max_steers` times in a row. |
 | `toolcall` | A tool-call delta without an id gets one. One without a name is dropped, and the model steered. |
 | `repeat` | The 3rd identical tool call with identical results is blocked with a note; later identical calls get a final note. |
+| `wrapup` | **Experimental, off by default** (add `"wrapup"` to a model's `features`; built for DeepSeek). After `wrapup_steps` (40) tool calls with no answer and no call to a file-writing tool (`wrapup_mutating`: write, edit, patch, apply_patch, multiedit), the model is steered once per task to report what it has found and say what it did not verify, or to carry on if the task still needs real work. The count restarts after an answer. Reason: in the 2026-11-30 review runs both arms named the planted bug after about 3 minutes and then made 71 and 99 more tool calls; one never reported. **Not yet tested live.** |
 | `log` | One JSONL record per primary turn and per intervention, in `~/.local/share/opencode-quirk-guard/`. |
 
 **Steering** uses `session.synthetic(..., delivery: "steer")`, which continues the running session. It is never
@@ -75,6 +76,8 @@ families): the half-finished thought shown as the answer would otherwise end an 
 Replay of the guard's 155 captured leak turns (2026-11-24 to 27) through the plugin's leak rule: in 90 of the 92
 turns where the model closed its own thought, the answer matches the guard's repair; in the other 63 the turn ended
 inside the leak, which the guard continued server-side and the plugin can only show and steer.
+
+**Stray zero-width space in tool input (0.2.1).** After the unescape, every zero-width space inside a tag-shaped string (`<name>`, `</name>`, `<｜name｜>`) in a tool input is removed (`stripStrayZw`). Run 39 (2026-11-29): the model carried the "space after the first character" habit over to `</tool_call>`, which is not a DeepSeek control token, and put it after `</`, so the unescape left it in a doc file. The scrub is not part of the escape round trip (`unesc(esc(s)) === s` is unchanged) and is logged as `stray zero-width space removed from tag-like string`.
 
 `announce` (on for DeepSeek): a turn that ends with `stop`, no tool call and a short text (300 characters or fewer) whose last sentence looks forward ("Writing the doc now.", "Now I'll write the doc, then verify it.") is steered once or twice in a row (`announce_max_steers`, reset by the next tool call) with a note to make the call. Questions, offers to the user ("say the word and I'll ...") and waiting on a helper are not announcements. In DS41 doc-writing runs 5 of 10 ended this way. Replayed on 489 recorded endings (299 run finals, 190 guard captures): it fires on 6 and all 6 are genuine announce-and-stop endings; on the other 483 it does not fire. This is not the guard's mode A (a loop, which `loop` covers): the guard does not handle it either.
 
