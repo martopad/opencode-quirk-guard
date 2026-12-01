@@ -38,7 +38,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 const ZW = "​";
 const END = "</think>";
 
@@ -98,6 +98,7 @@ const DEFAULTS = {
   wrapup_steps: 40,
   wrapup_max_steers: 1,    // per task (the count restarts after an answer)
   wrapup_mutating: ["write", "edit", "patch", "apply_patch", "multiedit"],  // a call to one of these restarts the count
+  wrapup_ignore: ["ctx_*"],  // tools that do not count (magic-context housekeeping: ctx_reduce, ctx_search, ctx_memory); "*" ends a pattern
   announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
@@ -841,7 +842,7 @@ const plugin = {
           if (rule.features.has("wrapup")) {
             const s = S(d.sessionID);
             if ((cfg.wrapup_mutating ?? []).includes(d.tool)) s.wcalls = 0;
-            else s.wcalls = (s.wcalls ?? 0) + 1;
+            else if (!(cfg.wrapup_ignore ?? []).some((p) => (p.endsWith("*") ? String(d.tool).startsWith(p.slice(0, -1)) : d.tool === p))) s.wcalls = (s.wcalls ?? 0) + 1;
             if (s.wcalls >= cfg.wrapup_steps && (s.wrapups ?? 0) < cfg.wrapup_max_steers) await steer(d.sessionID, "wrapup", { n: s.wcalls });
           }
         } catch (err) { log({ type: "error", hook: "execute.after", error: String(err?.stack ?? err).slice(0, 600) }); }

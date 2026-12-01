@@ -256,6 +256,19 @@ test("wrapup: one steer after 40 calls with no answer and no edit, with the coun
   CFG({});
 });
 
+test("wrapup: ctx_* housekeeping calls (magic-context) do not count toward the threshold", async () => {
+  CFG(WRAP);
+  const { hooks, steers } = await host({ w5: DS });
+  await calls(hooks, "w5", Array(39).fill("shell"));
+  await calls(hooks, "w5", Array(30).fill("ctx_reduce"));
+  await calls(hooks, "w5", ["ctx_search", "ctx_memory"]);
+  assert.equal(steers.length, 0);          // 39 real calls plus 32 housekeeping calls: still under 40
+  await calls(hooks, "w5", ["read"]);
+  assert.equal(steers.length, 1);          // the 40th real call
+  assert.match(steers[0].text, /you have now made 40 tool calls/);
+  CFG({});
+});
+
 test("wrapup: a write or edit restarts the count, so a coding task that keeps editing is not steered", async () => {
   CFG(WRAP);
   const { hooks, steers } = await host({ w2: DS });
