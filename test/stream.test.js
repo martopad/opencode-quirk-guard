@@ -218,6 +218,47 @@ test("loop: the stream is cut with a loop steer; not without the feature, after 
   assert.deepEqual(run(SR({ loop: true }), afterCall).actions.map((x) => x.reason).filter(Boolean), []);
 });
 
+// ---- reasoning loop (the `rloop` feature; detector ported from the server-side guard's mode B)
+const THINK_LOOP = "The build failed on the duplicate chk_fail, so the binary is stale.\n\n" + "OK.\n\nLet me execute.\n\nRunning.\n\nLet me do it.\n\nOK, doing it.\n\nExecuting.\n\n".repeat(400);
+const RLINES = (t) => [...t.matchAll(/[^\n]*\n\n/g)].map((m) => R(m[0])).join("");
+
+test("rloop: the detector fires on cycling lines, not on varied reasoning, code or too few lines", () => {
+  assert.equal(I.reasoningIsCircular(THINK_LOOP), true);
+  assert.equal(I.reasoningIsCircular(Array.from({ length: 80 }, (_, i) => `Step ${i}: check the value of register r${i} against the table.`).join("\n")), false);
+  assert.equal(I.reasoningIsCircular("```\n" + "Running the thing.\n".repeat(80) + "```\n"), false);  // code is not prose
+  assert.equal(I.reasoningIsCircular("OK.\n".repeat(30)), false);  // lines with fewer than 3 letters do not count, and neither do 30 lines
+  assert.equal(I.reasoningIsCircular("Let me run it.\n".repeat(39)), false);  // under 40 lines
+  assert.equal(I.reasoningIsCircular("Let me run it.\n".repeat(40)), true);
+});
+
+test("rloop: the stream is cut with an rloop steer; not without the feature, after a call, without tools, or when the steer cannot follow", () => {
+  const input = RLINES(THINK_LOOP) + F("length");
+  const reasons = (o) => run(SR(o), input).actions.map((x) => x.reason).filter(Boolean);
+  assert.deepEqual(reasons({ rloop: true }), ["rloop"]);
+  assert.deepEqual(reasons({ rloop: false }), []);
+  assert.deepEqual(reasons({ rloop: true, hasTools: false }), []);
+  assert.deepEqual(reasons({ rloop: true, steerOk: false }), []);
+  const sr = SR({ rloop: true }), o = run(sr, input);
+  assert.ok(o.actions.some((x) => x.type === "cut"));
+  assert.ok(o.text.length < input.length / 4);  // what follows the detection point is not forwarded
+  assert.equal(parse(o.text).finish, "stop");
+  assert.equal(sr.cutReason, "rloop");
+  assert.equal(sr.events[0].mode, "rloop");
+  assert.ok(sr.reasoning.length >= 2000 && sr.reasoning.length < 40000);
+  const afterCall = call(0, "call_1", "bash", '{"command":"ls"}') + input;
+  assert.deepEqual(run(SR({ rloop: true }), afterCall).actions.map((x) => x.reason).filter(Boolean), []);
+  const varied = Array.from({ length: 600 }, (_, i) => R(`Step ${i}: compare entry ${i} of the table with the map and note the result.\n\n`)).join("") + F("stop");
+  assert.deepEqual(run(SR({ rloop: true, empty: false }), varied).actions, []);
+});
+
+test("rloop: the Qwen4 rule turns it on, Qwen3 and the catch-all do not", () => {
+  const rule = (id) => I.DEFAULTS.models.find((r) => new RegExp(r.match, "i").test(id));
+  assert.ok(rule("qwen4-35b-a3b-swift").features.includes("rloop"));
+  assert.equal(rule("qwen4-35b-a3b-swift").family, "qwen");
+  assert.ok(!rule("qwen3.8-27b-text").features.includes("rloop"));
+  assert.ok(!rule("something-else").features.includes("rloop"));
+});
+
 test("announce-and-stop: a short announcement with no call is steered; answers, offers and questions are not", () => {
   const A = (t, o = {}) => run(SR({ announce: true, ...o }), R("x.") + C(t) + F("stop") + DONE).actions.map((a) => a.reason);
   for (const t of ["Writing the doc now.", "§30§ Now I'll write the doc, then verify it byte for byte.",

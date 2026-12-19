@@ -37,6 +37,7 @@ A harness can fix these without touching the server.
 | `toolcall` | A tool-call delta without an id gets one. One without a name is dropped, and the model steered. |
 | `repeat` | The 3rd identical tool call with identical results is blocked with a note; later identical calls get a final note. |
 | `wrapup` | **Experimental, off by default** (add `"wrapup"` to a model's `features`; built for DeepSeek). After `wrapup_steps` (40) tool calls with no answer and no call to a file-writing tool (`wrapup_mutating`: write, edit, patch, apply_patch, multiedit), the model is steered once per task to report what it has found and say what it did not verify, or to carry on if the task still needs real work. The count restarts after an answer. Calls to `ctx_*` tools (magic-context housekeeping) do not count (`wrapup_ignore`, 0.2.2). Reason: in the 2026-11-30 review runs both arms named the planted bug after about 3 minutes and then made 71 and 99 more tool calls; one never reported. Live test 2026-12-01 (18 reviews, 6 per threshold at 25, 30, 40): mean wall 24 to 27 min against 59 min without it, all reported, the planted bug named in every case; thresholds 25 and 30 gained nothing over 40. Only tested on read-only reviews. |
+| `rloop` | **Off unless listed** (on for the Qwen4 rule). A loop inside the *thinking*: the reasoning cycles through a few short lines ("OK.", "Let me execute.", "Running.") and never makes the call. **Agent steps only** (tools offered, no call yet): every 2,000 characters of reasoning, the last 40 prose lines are checked, and if fewer than half are unique the stream is cut and the model steered to make the call (a second steer in a row is shorter). The detector is the server-side guard's mode B early trigger (`detect.reasoning_is_circular`); a cut is made only when its steer can follow. See "Qwen4-35B-A3B". |
 | `log` | One JSONL record per primary turn and per intervention, in `~/.local/share/opencode-quirk-guard/`. |
 
 **Steering** uses `session.synthetic(..., delivery: "steer")`, which continues the running session. It is never
@@ -80,6 +81,34 @@ inside the leak, which the guard continued server-side and the plugin can only s
 **Stray zero-width space in tool input (0.2.1).** After the unescape, every zero-width space inside a tag-shaped string (`<name>`, `</name>`, `<｜name｜>`) in a tool input is removed (`stripStrayZw`). Run 39 (2026-11-29): the model carried the "space after the first character" habit over to `</tool_call>`, which is not a DeepSeek control token, and put it after `</`, so the unescape left it in a doc file. The scrub is not part of the escape round trip (`unesc(esc(s)) === s` is unchanged) and is logged as `stray zero-width space removed from tag-like string`.
 
 `announce` (on for DeepSeek): a turn that ends with `stop`, no tool call and a short text (300 characters or fewer) whose last sentence looks forward ("Writing the doc now.", "Now I'll write the doc, then verify it.") is steered once or twice in a row (`announce_max_steers`, reset by the next tool call) with a note to make the call. Questions, offers to the user ("say the word and I'll ...") and waiting on a helper are not announcements. In DS41 doc-writing runs 5 of 10 ended this way. Replayed on 489 recorded endings (299 run finals, 190 guard captures): it fires on 6 and all 6 are genuine announce-and-stop endings; on the other 483 it does not fire. This is not the guard's mode A (a loop, which `loop` covers): the guard does not handle it either.
+
+## Qwen4-35B-A3B (llama.cpp)
+
+The `^qwen4` rule (family `qwen`, same token list: all 33 entries are tokens of the Qwen4 GGUF) turns on `escape`, `leak`,
+`empty`, `toolcall`, `repeat` and `rloop`. Before 0.2.3 `qwen4-35b-a3b-swift` matched no rule and got only `repeat` and `log`.
+
+Its failure is the announce loop of DS41's mode A, but **inside the thinking**: on 2026-12-19 five turns ran to the output
+limit with 48K to 117K characters of reasoning, no answer and no call ("Executing." 829 times, "OK." 1,692 times). The
+`loop` feature does not see it (it reads the answer), and the server-side ds41-guard cannot be put in front of llama.cpp
+(it continues cut turns through the DS41 engine's `/tokenize` and `/v1/completions`).
+
+Replay of the 2,356 Qwen4 reasoning blocks in opencode's history through `StreamRepair` with `rloop` on:
+
+| Recorded turn ended with | Blocks | Cut |
+|---|---|---|
+| `length` (ran to the limit) | 11 | 5 (the 5 loops: cut at 10K to 24K characters instead of 48K to 117K; the other 6 are not loops) |
+| no finish (aborted) | 7 | 2 (both loops, cut at 16K and 22K of 113K and 62K) |
+| `stop` (an answer) | 190 | 0 |
+| `tool_calls` | 2,148 | 3 (all in one session; two are announce loops the model got out of, one repeats four long paragraphs three times) |
+
+Not caught, correctly: a 75K-character enumeration with 278 unique lines. Not caught, wrongly: one 114K block of loop
+filler mixed with real thoughts (981 unique lines), which ended in a call by itself. The phrase detector of `loop`, applied
+to reasoning, would miss the loops made of longer sentences ("OK — I think I've analyzed enough. Let me write the report."
+x184), which is why `rloop` uses the unique-line ratio.
+
+**Not measured:** what Qwen4 does after the steer. This is cut-and-steer: the looped text stays in opencode's history,
+and the budget experiment above found Qwen3.8 planning again after a cut. Check the log for `rloop` interventions that
+are followed by another `rloop` in the same session.
 
 ## Install
 

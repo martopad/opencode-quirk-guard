@@ -28,6 +28,11 @@
 //             makes the tool call (DS41: 2 of 10 seeds ran to the output limit, 4 more repeated 140-645 times before they
 //             called). Detector ported from our server-side guard (content_modal_count 8, content_short_run 16, two
 //             consecutive hits): the stream is cut and the model steered. OFF unless listed in a model's features.
+//   rloop     A loop inside the THINKING: the reasoning cycles through a few short lines ("OK." / "Let me execute." /
+//             "Running." for 100K characters) and never makes the call. Detector ported from the server-side guard's
+//             mode B early trigger (detect.reasoning_is_circular: over the last 40 prose lines fewer than half are
+//             unique, checked every 2,000 characters of reasoning). Agent steps only (tools offered, no call yet): the
+//             stream is cut and the model steered, as for the budget. OFF unless listed in a model's features.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -38,7 +43,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const ZW = "​";
 const END = "</think>";
 
@@ -80,6 +85,7 @@ const DEFAULTS = {
     { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
+    { match: "^qwen4", family: "qwen", features: [...ALL, "rloop"] },  // Qwen4-35B-A3B (llama.cpp): same token list; thinking loops, see the README
     { match: ".", features: ["repeat", "log"] },
   ],
   families: {},            // overrides of FAMILIES, by name
@@ -132,6 +138,11 @@ const DEFAULTS = {
     loop: "Note from the serving layer: your last reply was stuck repeating short announcements (\"Let me run it.\", " +
       "\"Run.\") without doing the step, so it was stopped. Do not announce it again. If a tool call is the next step, " +
       "make it now, using the tool-call format; otherwise give your answer in plain sentences.",
+    rloop: "Note from the serving layer: your thinking got stuck repeating the same short lines (\"OK.\", \"Let me " +
+      "execute.\") without doing the step, so it was stopped. Your thinking so far is kept above. Do not repeat it: " +
+      "make the tool call now, using the tool-call format, with no further thinking, or give your answer.",
+    rloop_again: "Note from the serving layer: your thinking got stuck repeating itself again. Make one tool call now, " +
+      "with no thinking before it, or give your answer from what you have and say what is still unresolved.",
     malformed: "Note from the serving layer: your last tool call was malformed (it had no tool name) and was " +
       "dropped. Make the call again, using the tool-call format, or give your answer.",
     wrapup: "Note from the serving layer: you have now made {n} tool calls in this task without giving an answer. If you " +
@@ -285,6 +296,24 @@ class ContentLoop {
   }
 }
 
+// ---------------------------------------------------------------------------------------- reasoning loop
+
+/** The guard's mode B early trigger (ds41-guard detect.reasoning_is_circular): the prose lines of the reasoning (code
+ * fences and lines with fewer than 3 letters skipped), and over the last `lines` of them fewer than `ratio` unique. */
+function reasoningIsCircular(text, lines = 40, ratio = 0.5) {
+  const out = [];
+  let fence = false;
+  for (const raw of text.split("\n")) {
+    const l = raw.trim();
+    if (l.startsWith("```")) { fence = !fence; continue; }
+    if (fence || (l.match(/[A-Za-z]/g) ?? []).length < 3) continue;
+    out.push(l);
+  }
+  if (out.length < lines) return false;
+  const recent = out.slice(-lines);
+  return new Set(recent).size / recent.length < ratio;
+}
+
 // ------------------------------------------------------------------------------------- announce-and-stop
 
 const A_ACT = "(?:write|writing|create|creating|run|running|read|reading|check|checking|open|opening|edit|editing|add|adding|update|updating|fix|fixing|implement|implementing|verify|verifying|inspect|inspecting|look|looking|search|searching|grep|apply|applying|build|building|test|testing|render|rendering|compare|comparing|fetch|start|starting|do|doing|make|making|call|calling|use|using|view|viewing|examine|examining|trace|tracing|confirm|confirming|generate|generating)";
@@ -316,14 +345,14 @@ function looksLikeAnnouncement(text, maxChars = 300) {
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, loop: false, announce: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, loop: false, rloop: false, announce: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
     this.rfield = "reasoning_content"; this.tpl = null;
     this.finish = null; this.cut = false; this.cutReason = null; this.done = false;
     this.events = [];
-    this.cl = null;
+    this.cl = null; this.rNext = 2000;
   }
   push(text) {
     const out = [];
@@ -371,7 +400,7 @@ class StreamRepair {
     if (r) {
       this.reasoning += r;
       if (this.phase === "start") this.phase = "reasoning";
-      if (this._budgetCut()) {  // forward this reasoning, nothing after it
+      if (this._budgetCut() || this._rloopCut()) {  // forward this reasoning, nothing after it
         out.push(c === null && tc === null && fr === null ? line + "\n\n" : this._chunk({ [this.rfield]: r }));
         return;
       }
@@ -523,6 +552,15 @@ class StreamRepair {
     if (!this.cl.feed(c) || !this._mayCut("loop", this.content.length)) return;
     this.cut = true; this.cutReason = "loop";
     this.events.push({ mode: "loop", action: "cut", chars: this.content.length, segments: this.cl.segs.length });
+  }
+  /** A loop in the thinking: every 2,000 characters of reasoning, with no call made yet, run the circular check. */
+  _rloopCut() {
+    if (this.cut || !this.o.rloop || !this.o.hasTools || this.calls > 0 || this.reasoning.length < this.rNext) return false;
+    this.rNext = this.reasoning.length + 2000;
+    if (!reasoningIsCircular(this.reasoning) || !this._mayCut("rloop", this.reasoning.length)) return false;
+    this.cut = true; this.cutReason = "rloop";
+    this.events.push({ mode: "rloop", action: "cut", chars: this.reasoning.length });
+    return true;
   }
   _budgetCut() {
     if (this.cut || !this.o.budget || !this.o.hasTools || this.calls > 0) return false;
@@ -680,6 +718,10 @@ const plugin = {
         s.budgets = (s.budgets ?? 0) + 1;
         text = (s.budgets > 1 ? cfg.texts.budget_again : cfg.texts.budget).replace("{chars}", String(extra.chars ?? cfg.budget_chars));
       }
+      if (reason === "rloop") {
+        s.rloops = (s.rloops ?? 0) + 1;
+        if (s.rloops > 1) text = cfg.texts.rloop_again;
+      }
       if (reason === "wrapup") {
         s.wrapups = (s.wrapups ?? 0) + 1;
         if (s.wrapups > cfg.wrapup_max_steers) return log({ ...rec, action: "skipped", why: "wrapup_max_steers" });
@@ -741,8 +783,8 @@ const plugin = {
         const rule = s.rule ?? resolveModel(cfg, d.model);
         if (!rule) return;
         const f = rule.features;
-        if (!["leak", "empty", "toolcall", "announce", "log"].some((x) => f.has(x))) return;
-        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), announce: f.has("announce"),
+        if (!["leak", "empty", "toolcall", "announce", "rloop", "log"].some((x) => f.has(x))) return;
+        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), rloop: f.has("rloop"), announce: f.has("announce"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
@@ -755,7 +797,7 @@ const plugin = {
           log({ type: "turn", session: sid, model: d.model?.id ?? null, agent: s.agent ?? null, reasoning_chars: sr.reasoning.length,
                 answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
                 leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass });
-          if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; }
+          if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; s.rloops = 0; }
           if (sr.calls === 0 && !blank(sr.content)) { s.wcalls = 0; s.wrapups = 0; }  // an answer ends the task: wrapup counts again from zero
           if (sr.calls > 0) s.announces = 0;
         };
@@ -853,6 +895,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { ContentLoop, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
+plugin._internals = { ContentLoop, reasoningIsCircular, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;
