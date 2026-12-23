@@ -13,6 +13,10 @@
 //             hidden); past leak_cap_chars the stream is cut and the model steered.
 //   empty     A turn that ends with no text and no tool call (while tools were offered) ends `opencode run`.
 //             The model is steered to continue (at most empty_max_steers in a row).
+//             opencode 2.6.5+ also continues such a turn itself (and fails the run on the third in a row), so a turn
+//             we have steered that shows nothing (no text, no call) ends as "tool_calls" instead of "stop":
+//             opencode then only takes our steer. The same goes for every other steer of a turn that shows nothing
+//             (a cut, a leak, a dropped call). A turn we do not steer keeps "stop".
 //   toolcall  A tool-call delta without an id gets one; one without a name (it crashes the turn:
 //             "tool call delta is missing id or name") is dropped and the model steered.
 //   repeat    The 3rd identical tool call with identical results is blocked with a note; later ones with a
@@ -43,7 +47,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.3";
+const VERSION = "0.2.4";
 const ZW = "​";
 const END = "</think>";
 
@@ -339,6 +343,20 @@ function looksLikeAnnouncement(text, maxChars = 300) {
 }
 
 // --------------------------------------------------------------------------------------------- stream repair
+
+/** One SSE event with its "stop" finish turned into "tool_calls"; anything else comes back unchanged. opencode 2.6.5+
+ * answers a turn that ends "stop" with no text and no call with its own "continue" note, which on a turn we steer
+ * means two notes and an extra model turn. "tool_calls" with no call just ends the step, and the queued steer goes on.
+ * Not "unknown" or another value: opencode takes those for a broken stream. */
+function asToolCalls(sse) {
+  if (!sse.startsWith("data:")) return sse;
+  try {
+    const j = JSON.parse(sse.slice(5));
+    if (j.choices?.[0]?.finish_reason !== "stop") return sse;
+    j.choices[0].finish_reason = "tool_calls";
+    return "data: " + JSON.stringify(j) + "\n\n";
+  } catch { return sse; }  // "data: [DONE]"
+}
 
 /** An OpenAI-compatible SSE stream transformer. push(text) and end() return a list of items in output order:
  * strings (SSE text to forward) and actions ({type: "steer", reason} to perform before what follows,
@@ -741,6 +759,7 @@ const plugin = {
       try {
         await session.synthetic({ sessionID: sid, id: ascendingId(), text, delivery: "steer" });
         log({ ...rec, action: "steered", n: s.steers });
+        return true;
       } catch (e) { log({ ...rec, action: "failed", error: String(e).slice(0, 300) }); }
     };
 
@@ -789,7 +808,7 @@ const plugin = {
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
         const reader = d.response.body.getReader(), dec = new TextDecoder(), enc = new TextEncoder();
-        let finished = false, bypass = false;
+        let finished = false, bypass = false, noStop = false;
         const t0 = Date.now();
         const turnLog = () => {
           if (!f.has("log")) return;
@@ -804,9 +823,10 @@ const plugin = {
         const emit = async (items, ctrl) => {
           let n = 0;
           for (const it of items) {
-            if (typeof it === "string") { if (it) { ctrl.enqueue(enc.encode(it)); n++; } }
+            if (typeof it === "string") { if (it) { ctrl.enqueue(enc.encode(noStop ? asToolCalls(it) : it)); n++; } }
             else if (it.type === "cut") { try { await reader.cancel(); } catch {} }
-            else if (it.type === "steer") await steer(sid, it.reason, it);
+            // only once the steer is in: with none, "stop" is right, and opencode's own continuation still applies
+            else if (it.type === "steer" && await steer(sid, it.reason, it) && sr.calls === 0 && blank(sr.content)) noStop = true;
           }
           return n;
         };

@@ -86,7 +86,7 @@ test("http.response: an empty answer is steered once with an ascending id, and l
   const before = I.ascendingId();
   await hooks["s:http.response"](d);
   const out = await d.response.text();
-  assert.equal(parse(out).finish, "stop");
+  assert.equal(parse(out).finish, "tool_calls");
   assert.equal(steers.length, 1);
   assert.match(steers[0].text, /ended without a tool call or an answer/);
   assert.ok(steers[0].id > before, "steer id sorts after earlier ids");
@@ -115,6 +115,30 @@ test("http.response: a leak is repaired through the wrapper", async () => {
   const o = parse(await d.response.text());
   assert.equal(o.content, "§2§ Report.");
   assert.equal(o.reasoning, "contains `<" + ZW + "/think>` markers here.");
+});
+
+test("http.response: only a steered turn that shows nothing ends as tool_calls (opencode 2.6.5+ continues a silent stop itself)", async () => {
+  const { hooks, steers } = await host();
+  const turn = async (sid, model, agent, body) => {
+    await hooks["s:context"]({ sessionID: sid, model, agent, tools: {}, system: [], messages: [] });
+    const d = { sessionID: sid, kind: "primary", model, response: new Response(body) };
+    await hooks["s:http.response"](d);
+    return parse(await d.response.text());
+  };
+  const empty = R("Thinking.") + F("stop") + DONE;
+  for (let i = 0; i < 2; i++) assert.equal((await turn("q1", GLM, "build", empty)).finish, "tool_calls");
+  const third = await turn("q1", GLM, "build", empty);  // past empty_max_steers: no steer, so opencode's own note applies
+  assert.equal(steers.length, 2);
+  assert.equal(third.finish, "stop");
+  assert.equal(third.done, true);
+  assert.equal((await turn("q2", GLM, "magic-context-historian", empty)).finish, "stop");  // never steered
+  const said = await turn("q3", DS, "build", R("x.") + C("Writing the doc now.") + F("stop") + DONE);  // steered, but visible
+  assert.equal(said.finish, "stop");
+  // the rebuilt-event path: a call with no name is dropped, and the turn has nothing left to show
+  const nameless = `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]},"finish_reason":null}]}\n\n`;
+  const dropped = await turn("q4", GLM, "build", nameless + F("tool_calls") + DONE);
+  assert.equal(dropped.finish, "tool_calls");
+  assert.deepEqual(dropped.calls, []);
 });
 
 test("disabled by config: no hooks", async () => {
@@ -156,7 +180,7 @@ test("http.response: a budget cut steers with the budget note, then the firmer o
     return parse(await d.response.text());
   };
   const o = await turn(body + F("length"));
-  assert.equal(o.finish, "stop");
+  assert.equal(o.finish, "tool_calls");
   assert.equal(steers.length, 1);
   assert.match(steers[0].text, /ran past the budget \(2\d\d characters of thinking and text\)/);
   await turn(body + F("length"));
@@ -177,14 +201,14 @@ test("http.response: after max_steers_in_a_row cuts, the next long step is not c
     await hooks["s:http.response"](d);
     return parse(await d.response.text());
   };
-  for (let i = 0; i < 3; i++) assert.equal((await turn(body + F("length"))).finish, "stop");  // cut and steered
+  for (let i = 0; i < 3; i++) assert.equal((await turn(body + F("length"))).finish, "tool_calls");  // cut and steered
   assert.equal(steers.length, 3);
   const o = await turn(body + C("Final answer.") + F("stop"));  // the allowance is used: run on, uncut
   assert.equal(steers.length, 3);
   assert.equal(o.content, "Final answer.");
   assert.ok(o.reasoning.length > 600);
   await turn(R("ok.") + C("Done.") + F("stop"));  // a productive turn resets the allowance
-  assert.equal((await turn(body + F("length"))).finish, "stop");
+  assert.equal((await turn(body + F("length"))).finish, "tool_calls");
   assert.equal(steers.length, 4);
   writeFileSync(join(tmp, "opencode", "quirk-guard.json"), JSON.stringify({ log_dir: join(tmp, "log") }));
 });

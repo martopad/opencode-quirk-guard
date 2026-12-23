@@ -40,6 +40,13 @@ A harness can fix these without touching the server.
 | `rloop` | **Off unless listed** (on for the Qwen4 rule). A loop inside the *thinking*: the reasoning cycles through a few short lines ("OK.", "Let me execute.", "Running.") and never makes the call. **Agent steps only** (tools offered, no call yet): every 2,000 characters of reasoning, the last 40 prose lines are checked, and if fewer than half are unique the stream is cut and the model steered to make the call (a second steer in a row is shorter). The detector is the server-side guard's mode B early trigger (`detect.reasoning_is_circular`); a cut is made only when its steer can follow. See "Qwen4-35B-A3B". |
 | `log` | One JSONL record per primary turn and per intervention, in `~/.local/share/opencode-quirk-guard/`. |
 
+**opencode 2.6.5+ and empty turns (0.2.4):** opencode now continues a turn that ends `stop` with no text and no tool call
+by itself, with a generic note, and fails the run (`empty-response`) on the third in a row. On top of our steer that gave
+two notes and one extra model turn per empty or cut turn. A turn that shows nothing now ends as `tool_calls` (with no
+call) once our steer is in, so only the steer continues it. A turn we do not steer (hidden agent, a `*_max_steers` cap
+reached) keeps `stop`, and opencode's continuation takes over: a loop that survives our steers ends in that error
+instead of ending quietly.
+
 **Steering** uses `session.synthetic(..., delivery: "steer")`, which continues the running session. It is never
 applied to magic-context's hidden helper agents (`skip_agents`).
 
@@ -117,7 +124,7 @@ mkdir -p ~/.config/opencode/plugins
 cp quirk-guard.js ~/.config/opencode/plugins/
 ```
 
-Restart opencode. Written for opencode v2 (tested on 2.4.1); the plugin feature-checks the host API it uses.
+Restart opencode. Written for opencode v2 (tested on 2.4.1, 0.2.4 on 2.6.7); the plugin feature-checks the host API it uses.
 
 ## Config
 
