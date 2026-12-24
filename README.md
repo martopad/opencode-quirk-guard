@@ -90,6 +90,13 @@ inside the leak, which the guard continued server-side and the plugin can only s
 
 `announce` (on for DeepSeek): a turn that ends with `stop`, no tool call and a short text (300 characters or fewer) whose last sentence looks forward ("Writing the doc now.", "Now I'll write the doc, then verify it.") is steered once or twice in a row (`announce_max_steers`, reset by the next tool call) with a note to make the call. Questions, offers to the user ("say the word and I'll ...") and waiting on a helper are not announcements. In DS41 doc-writing runs 5 of 10 ended this way. Replayed on 489 recorded endings (299 run finals, 190 guard captures): it fires on 6 and all 6 are genuine announce-and-stop endings; on the other 483 it does not fire. This is not the guard's mode A (a loop, which `loop` covers): the guard does not handle it either.
 
+Since 0.2.6 `announce` does not steer while the model has a reason to wait: a background subagent of its own still works, or
+its last step started a background command. opencode wakes the model when either reports back, so "I'll read the report when
+it lands" is the right end of that turn. Of the seven steers recorded until 2026-12-24, six came while such a job was
+running; the other one, where the model only believed that something was running, still gets its steer. An older background
+command does not count (a server never reports back), and neither does a subagent that has done nothing for `job_lost_s`
+(600 seconds). A steer held back this way is logged as `announce` / `waiting`.
+
 `findings` (0.2.5, on for DeepSeek): DS41 keeps its conclusions in its thinking. In a long session on 2026-12-23 about 98%
 of its steps had no visible text, and it solved the same problem again after a context cut. The context plugin
 (magic-context) folds old messages into summaries made from the visible text and the tool calls only, which was 85% of the

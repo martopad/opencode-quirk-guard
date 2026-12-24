@@ -448,3 +448,60 @@ test("findings: which lines count, and what the log records", async () => {
   assert.deepEqual(recs.filter((x) => x.mode === "findings").map((x) => [x.action, x.try, x.calls, x.lines]), [["ignored", 1, 15, 0], ["answered", 2, 16, 2]]);
   assert.equal(recs.filter((x) => x.type === "turn").at(-1).findings, 2);
 });
+
+// ------------------------------------------------------------------- announce while a background job runs (2026-12-24)
+// The cases are the seven announce steers recorded until then: six while a job was running, one with nothing running.
+const LATER = "It runs now; I'll check the result once it lands.";
+const back = (id, state) => `<background-result kind="${id.startsWith("ses_") ? "subagent" : "shell"}" ${id.startsWith("ses_") ? "sessionID" : "id"}="${id}" state="${state}" x="y">\nreport\n</background-result>`;
+/** One step: the new messages after the last reply, the reply, and its tool calls as [tool, id of the job it starts]. */
+async function turn(h, sid, { fresh = [], text = "", calls = [], parts = false } = {}) {
+  await h.hooks["s:context"]({ sessionID: sid, model: DS, agent: "build", tools: {}, system: [], messages: [] });
+  const messages = [{ role: "user", content: "go" }, { role: "assistant", content: "ok" }, ...fresh.map((x) => ({ role: "user", content: parts ? [{ type: "text", text: x }] : x }))];
+  const q = { sessionID: sid, kind: "primary", model: DS, request: new Request("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: DS.id, tools: [{}], messages }) }) };
+  await h.hooks["s:http.request"](q);
+  const before = h.steers.length;
+  const d = { sessionID: sid, kind: "primary", model: DS, response: new Response(R("hm.") + (text ? C(text) : "") + (calls.length ? CALL() + F("tool_calls") : F("stop")) + DONE, { headers: { "content-type": "text/event-stream" } }) };
+  await h.hooks["s:http.response"](d); await d.response.text();
+  for (const [tool, id] of calls) {
+    const c = { tool, sessionID: sid, input: { u: uniq++ } }; await h.hooks["t:execute.before"](c);
+    const out = !id ? "out" : id.startsWith("ses_") ? `The subagent is working in the background (sessionID: ${id}). You will receive a message.` : `Command moved to the background (shell ID: ${id}).\nPID: 1`;
+    await h.hooks["t:execute.after"]({ ...c, status: "completed", result: { content: [{ type: "text", text: out }] } });
+  }
+  return h.steers.length > before;
+}
+test("announce: quiet while a subagent works, also steps later, after housekeeping and after a report in between", async () => {
+  CFG({}); const h = await host();
+  await turn(h, "j1", { calls: [["subagent", "ses_k1"]] });
+  assert.equal(await turn(h, "j1", { text: LATER }), false);
+  await turn(h, "j1", { calls: [["shell"], ["read"]] }); await turn(h, "j1", { calls: [["ctx_reduce"]] });
+  assert.equal(await turn(h, "j1", { text: LATER }), false);
+  assert.equal(await turn(h, "j1", { fresh: [back("ses_k1", "running")], text: LATER }), false);
+  assert.equal(await turn(h, "j1", { fresh: [back("ses_k1", "completed")], text: LATER }), true, "the job is back: the rule applies again");
+  await turn(h, "j1", { calls: [["subagent", "ses_k1"]] });
+  assert.equal(await turn(h, "j1", { text: LATER }), false, "a second job for the same subagent");
+  assert.equal(await turn(h, "j1", { fresh: [back("ses_k1", "failed")], parts: true, text: LATER }), true);
+});
+test("announce: quiet right after a background command, not for an older one or one that is back", async () => {
+  CFG({}); const h = await host();
+  await turn(h, "j2", { calls: [["shell", "sh_1"]] });
+  assert.equal(await turn(h, "j2", { text: LATER }), false);
+  await turn(h, "j2", { calls: [["shell"]] });
+  assert.equal(await turn(h, "j2", { text: LATER }), true, "an older command, for example a server");
+  await turn(h, "j2", { calls: [["shell", "sh_2"], ["read"]] }); await turn(h, "j2", { calls: [["ctx_reduce"]] });
+  assert.equal(await turn(h, "j2", { text: LATER }), false, "housekeeping in between, other calls in the same step");
+  assert.equal(await turn(h, "j2", { fresh: [back("sh_2", "completed")], text: LATER }), true);
+});
+test("announce: steers when nothing runs, or when the subagent has been silent for 10 minutes", async () => {
+  CFG({}); const h = await host();
+  await turn(h, "j3", { calls: [["shell"]] });
+  assert.equal(await turn(h, "j3", { text: "The download goes on in the background; I'll verify it as soon as it completes." }), true);
+  const b = await host(), real = Date.now; let plus = 0; Date.now = () => real() + plus;
+  try {
+    await turn(b, "j4", { calls: [["subagent", "ses_k4"]] });
+    plus = 500e3; await turn(b, "ses_k4", { calls: [["shell"]] });
+    plus = 1000e3; assert.equal(await turn(b, "j4", { text: LATER }), false, "it worked 500 s ago");
+    plus = 1200e3; assert.equal(await turn(b, "j4", { text: LATER }), true, "nothing for 700 s");
+  } finally { Date.now = real; }
+  const logs = readdirSync(join(tmp, "log")).flatMap((x) => readFileSync(join(tmp, "log", x), "utf8").trim().split("\n").map((l) => JSON.parse(l)));
+  assert.ok(logs.some((l) => l.mode === "announce" && l.action === "waiting" && l.session === "j4"));
+});

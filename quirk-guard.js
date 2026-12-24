@@ -54,7 +54,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.5";
+const VERSION = "0.2.6";
 const ZW = "​";
 const END = "</think>";
 
@@ -121,6 +121,7 @@ const DEFAULTS = {
   findings_steps: 15,
   findings_tries: 4,       // requests in a row that carry the reminder while it is not answered
   findings_ignore: ["ctx_*"],  // tools that do not count, as for wrapup_ignore
+  job_lost_s: 600,         // announce waits for a background subagent; one that has done nothing for this long counts as lost
   announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
@@ -382,7 +383,7 @@ function asToolCalls(sse) {
  * {type: "cut"} to cancel the upstream). Unchanged events are forwarded byte for byte. */
 class StreamRepair {
   constructor(o = {}) {
-    this.o = { leak: true, empty: true, toolcall: true, loop: false, rloop: false, announce: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
+    this.o = { leak: true, empty: true, toolcall: true, loop: false, rloop: false, announce: false, waiting: false, hasTools: true, cap: 32000, hold: 400, budget: 0, steerOk: true, ...o };
     this.buf = ""; this.reasoning = ""; this.content = ""; this.routed = "";
     this.phase = "start"; this.pend = ""; this.lpend = "";
     this.calls = 0; this.dropped = 0; this.callIdx = new Map();
@@ -497,8 +498,10 @@ class StreamRepair {
       } else if (fr === "stop" && this.o.hasTools && this.o.steerOk && this.calls === 0 && this.openLeak) {
         steer = "runaway";  // the turn ended inside leaked thinking: the answer shown is a half-finished thought
       } else if (fr === "stop" && this.o.announce && this.o.hasTools && this.o.steerOk && this.calls === 0 && looksLikeAnnouncement(this.content)) {
-        steer = "announce";  // the turn ended on "Writing the doc now." with no call: the run would stop there
-        this.events.push({ mode: "announce", action: "steer", chars: this.content.length });
+        // the turn ended on "Writing the doc now." with no call: the run would stop there. Not while a background job
+        // runs: "I'll read the report when it lands" is right then, and opencode wakes the model
+        if (!this.o.waiting) steer = "announce";
+        this.events.push({ mode: "announce", action: this.o.waiting ? "waiting" : "steer", chars: this.content.length });
       }
       this.finish = frOut;
     }
@@ -670,6 +673,27 @@ class RepeatGuard {
 const FINDING = /^[\s>*_`#-]*(?:§\d+[a-z]?§[\s>*_`#-]*)?(?:FOUND|UNTESTED GUESS|LIKELY|RULED OUT|OPEN)\b/gm;
 function countFindings(text) { return (text.match(FINDING) ?? []).length; }
 
+// -------------------------------------------------------------------------------------------- background jobs
+
+/** The tool result of a job that goes on in the background, and the message opencode sends when it reports back
+ * (state "running": a subagent's report between two rounds of work, the job goes on). opencode 2.6.7. */
+const JOB_STARTED = /(?:working in the background \(sessionID: |moved to the background \(shell ID: )((?:ses|sh)_\w+)/;
+const JOB_BACK = /<background-result\b[^>]*?(?:sessionID|id)=\\?"((?:ses|sh)_\w+)\\?"[^>]*?state=\\?"(\w+)/g;
+
+/** Takes the jobs that reported back off the list. Only the messages after the last reply are new; an older report may
+ * belong to an earlier round of a subagent that works again. */
+function jobsBack(s, messages) {
+  if (!s.jobs?.size && !s.shells?.size) return;
+  const fresh = (messages ?? []).slice((messages ?? []).findLastIndex((m) => m.role === "assistant") + 1);
+  for (const [, id, state] of JSON.stringify(fresh).matchAll(JOB_BACK)) if (state !== "running") { s.jobs?.delete(id); s.shells?.delete(id); }
+}
+
+/** Whether the model has a reason to end its turn and wait: a subagent of its own still works, or its last step started a
+ * background command. An older command does not count: a server never reports back. */
+function isWaiting(s, S, lostMs, now = Date.now()) {
+  return (s.shells?.size ?? 0) > 0 || [...(s.jobs ?? [])].some(([id, at]) => now - Math.max(at, S(id).seen ?? 0) < lostMs);
+}
+
 // ---------------------------------------------------------------------------------------------------- helpers
 
 /** Whether a tool is on an ignore list; "*" ends a pattern. */
@@ -821,6 +845,7 @@ const plugin = {
         const body = await d.request.clone().text();
         const j = JSON.parse(body);
         const s = S(d.sessionID);
+        s.seen = Date.now(); s.newStep = true; jobsBack(s, j.messages);
         s.hasTools = Array.isArray(j.tools) && j.tools.length > 0 && j.tool_choice !== "none";
         s.fsent = false;
         // the findings reminder, only in the middle of a run (the prompt ends with tool results): a message from the user,
@@ -844,7 +869,7 @@ const plugin = {
         if (!rule) return;
         const f = rule.features;
         if (!["leak", "empty", "toolcall", "announce", "rloop", "findings", "log"].some((x) => f.has(x))) return;
-        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), rloop: f.has("rloop"), announce: f.has("announce"),
+        const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), rloop: f.has("rloop"), announce: f.has("announce"), waiting: isWaiting(s, S, cfg.job_lost_s * 1000),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
                                       steerOk: can.synthetic && !skipAgent(s.agent) && s.steers < cfg.max_steers_in_a_row });
@@ -858,6 +883,7 @@ const plugin = {
             // findings, an answer (it ends the task) or too many tries: count again from zero
             if (n || (sr.calls === 0 && !blank(sr.content)) || (s.ftries ?? 0) >= cfg.findings_tries) { s.fcalls = 0; s.ftries = 0; s.fdue = false; }
           }
+          s.seen = Date.now();
           if (!f.has("log")) return;
           for (const ev of sr.events) log({ type: "intervention", session: sid, model: d.model?.id ?? null, ...ev });
           log({ type: "turn", session: sid, model: d.model?.id ?? null, agent: s.agent ?? null, reasoning_chars: sr.reasoning.length,
@@ -943,6 +969,13 @@ const plugin = {
       });
       await tool.hook("execute.after", async (d) => {
         try {
+          const own = S(d.sessionID); own.seen = Date.now();
+          if (!d.codemode && !ignoredTool(cfg.findings_ignore, d.tool)) {
+            if (own.newStep) { own.shells = new Set(); own.newStep = false; }  // a new step with real calls: older commands do not count
+            const id = JSON.stringify(d.result ?? "").match(JOB_STARTED)?.[1];
+            if (id?.startsWith("ses_") && d.tool === "subagent") (own.jobs ??= new Map()).set(id, Date.now());
+            else if (id?.startsWith("sh_") && d.tool === "shell") (own.shells ??= new Set()).add(id);
+          }
           const rule = await ruleFor(d.sessionID);
           if (!rule) return;
           if (rule.features.has("repeat")) {
@@ -969,6 +1002,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { ContentLoop, reasoningIsCircular, countFindings, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
+plugin._internals = { jobsBack, isWaiting, ContentLoop, reasoningIsCircular, countFindings, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;
