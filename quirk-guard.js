@@ -37,6 +37,13 @@
 //             mode B early trigger (detect.reasoning_is_circular: over the last 40 prose lines fewer than half are
 //             unique, checked every 2,000 characters of reasoning). Agent steps only (tools offered, no call yet): the
 //             stream is cut and the model steered, as for the budget. OFF unless listed in a model's features.
+//   findings  In a long session the thinking is lost: a context plugin (magic-context) deletes it and leaves it out of the
+//             summaries that replace older work, so the model solves the same thing twice. After findings_steps tool calls
+//             with no finding written as visible text (a line that starts with FOUND, UNTESTED GUESS, RULED OUT or OPEN), a reminder
+//             to write them down is added to the end of the next request, and to the ones after it until findings appear (at
+//             most findings_tries requests); then the count starts again. It is added to the request only ("http.request"),
+//             not to the session: a model that sees earlier reminders in its history stops answering them, and a steer after
+//             a tool call can restart a session the user has just stopped. On for DeepSeek, see the README.
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -47,7 +54,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 const ZW = "​";
 const END = "</think>";
 
@@ -86,7 +93,7 @@ const DEFAULTS = {
   log_dir: null,  // default ~/.local/share/opencode-quirk-guard
   // first match on the model id wins (case-insensitive regex)
   models: [
-    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "log"] },  // DS41 (experimental/ds41): see the README
+    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "findings", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: "^qwen4", family: "qwen", features: [...ALL, "rloop"] },  // Qwen4-35B-A3B (llama.cpp): same token list; thinking loops, see the README
@@ -109,6 +116,11 @@ const DEFAULTS = {
   wrapup_max_steers: 1,    // per task (the count restarts after an answer)
   wrapup_mutating: ["write", "edit", "patch", "apply_patch", "multiedit"],  // a call to one of these restarts the count
   wrapup_ignore: ["ctx_*"],  // tools that do not count (magic-context housekeeping: ctx_reduce, ctx_search, ctx_memory); "*" ends a pattern
+  // findings: tool calls without a written finding before the reminder. DS41 at high made 41 calls (median) between two
+  // context cuts, so 15 gives about two reminders before each cut (2026-12-24, see the README)
+  findings_steps: 15,
+  findings_tries: 4,       // requests in a row that carry the reminder while it is not answered
+  findings_ignore: ["ctx_*"],  // tools that do not count, as for wrapup_ignore
   announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
@@ -153,6 +165,13 @@ const DEFAULTS = {
       "have already found what the task asks for (for example the problems in a review), report it now: state each finding " +
       "with file and line, and say plainly what you did not verify. Do not start new verification for its own sake. If the " +
       "task still needs real work (edits, a test run), carry on.",
+    // "UNTESTED GUESS", not "LIKELY": the summary writer (Qwen4) turned most LIKELY lines into facts
+    findings: "<system-reminder>\n" +
+      "Note from the serving layer: you did not write down your findings, so nothing you have learned since your " +
+      "last such lines is saved. Begin your next reply with visible text, before any tool call: one line each for " +
+      "the facts you would need if your thinking were deleted now, starting with FOUND:, UNTESTED GUESS:, RULED " +
+      "OUT: or OPEN:. Then make your next tool call in the same reply.\n" +
+      "</system-reminder>",
     repeat_note: "Note from the serving layer: your last {n} tool calls in a row were identical ({tool}) and " +
       "returned identical results. Repeating them will not give new information. Use the results you already " +
       "have: either take a different action or give your final answer now.",
@@ -645,7 +664,18 @@ class RepeatGuard {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------- findings
+
+/** A line of visible text that records a finding, with the markdown or the §N§ tag a model may put before the label. */
+const FINDING = /^[\s>*_`#-]*(?:§\d+[a-z]?§[\s>*_`#-]*)?(?:FOUND|UNTESTED GUESS|LIKELY|RULED OUT|OPEN)\b/gm;
+function countFindings(text) { return (text.match(FINDING) ?? []).length; }
+
 // ---------------------------------------------------------------------------------------------------- helpers
+
+/** Whether a tool is on an ignore list; "*" ends a pattern. */
+function ignoredTool(list, tool) {
+  return (list ?? []).some((p) => (p.endsWith("*") ? String(tool).startsWith(p.slice(0, -1)) : tool === p));
+}
 
 let idCounter = 0, lastMs = 0;
 const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -784,12 +814,23 @@ const plugin = {
       } catch (err) { log({ type: "error", hook: "context", error: String(err?.stack ?? err).slice(0, 600) }); }
     });
 
+    // whether the step offers tools, and the findings reminder
     await session.hook("http.request", async (d) => {
       try {
         if (d.kind !== "primary") return;
         const body = await d.request.clone().text();
         const j = JSON.parse(body);
-        S(d.sessionID).hasTools = Array.isArray(j.tools) && j.tools.length > 0 && j.tool_choice !== "none";
+        const s = S(d.sessionID);
+        s.hasTools = Array.isArray(j.tools) && j.tools.length > 0 && j.tool_choice !== "none";
+        s.fsent = false;
+        // the findings reminder, only in the middle of a run (the prompt ends with tool results): a message from the user,
+        // or a steer, stays the last thing the model reads
+        if (s.fdue && s.hasTools && !skipAgent(s.agent) && s.rule?.features.has("findings") && j.messages?.at(-1)?.role === "tool") {
+          j.messages.push({ role: "user", content: cfg.texts.findings });
+          const headers = new Headers(d.request.headers); headers.delete("content-length");
+          d.request = new Request(d.request.url, { method: d.request.method, headers, body: JSON.stringify(j), signal: d.request.signal });
+          s.fsent = true;
+        }
       } catch {}
     });
 
@@ -802,7 +843,7 @@ const plugin = {
         const rule = s.rule ?? resolveModel(cfg, d.model);
         if (!rule) return;
         const f = rule.features;
-        if (!["leak", "empty", "toolcall", "announce", "rloop", "log"].some((x) => f.has(x))) return;
+        if (!["leak", "empty", "toolcall", "announce", "rloop", "findings", "log"].some((x) => f.has(x))) return;
         const sr = new StreamRepair({ leak: f.has("leak"), empty: f.has("empty"), toolcall: f.has("toolcall"), loop: f.has("loop"), rloop: f.has("rloop"), announce: f.has("announce"),
                                       hasTools: s.hasTools !== false, cap: cfg.leak_cap_chars, hold: cfg.hold_max_chars,
                                       budget: f.has("budget") ? (rule.budget_chars ?? cfg.budget_chars) : 0,
@@ -811,11 +852,18 @@ const plugin = {
         let finished = false, bypass = false, noStop = false;
         const t0 = Date.now();
         const turnLog = () => {
+          if (f.has("findings")) {
+            const n = countFindings(sr.content), sent = s.fsent; s.fsent = false;
+            if (sent) { s.ftries = (s.ftries ?? 0) + 1; log({ type: "intervention", mode: "findings", action: n ? "answered" : "ignored", session: sid, model: d.model?.id ?? null, calls: s.fcalls, try: s.ftries, lines: n }); }
+            // findings, an answer (it ends the task) or too many tries: count again from zero
+            if (n || (sr.calls === 0 && !blank(sr.content)) || (s.ftries ?? 0) >= cfg.findings_tries) { s.fcalls = 0; s.ftries = 0; s.fdue = false; }
+          }
           if (!f.has("log")) return;
           for (const ev of sr.events) log({ type: "intervention", session: sid, model: d.model?.id ?? null, ...ev });
           log({ type: "turn", session: sid, model: d.model?.id ?? null, agent: s.agent ?? null, reasoning_chars: sr.reasoning.length,
                 answer_chars: sr.content.length, tool_calls: sr.calls, dropped_calls: sr.dropped, finish: sr.finish,
-                leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass });
+                leak: sr.events.some((e) => e.mode === "leak"), cut: sr.cutReason, wall_s: (Date.now() - t0) / 1000, bypass,
+                ...(f.has("findings") ? { findings: countFindings(sr.content) } : {}) });
           if (sr.calls > 0 || !blank(sr.content)) { s.steers = 0; s.empties = 0; s.budgets = 0; s.rloops = 0; }
           if (sr.calls === 0 && !blank(sr.content)) { s.wcalls = 0; s.wrapups = 0; }  // an answer ends the task: wrapup counts again from zero
           if (sr.calls > 0) s.announces = 0;
@@ -904,8 +952,14 @@ const plugin = {
           if (rule.features.has("wrapup")) {
             const s = S(d.sessionID);
             if ((cfg.wrapup_mutating ?? []).includes(d.tool)) s.wcalls = 0;
-            else if (!(cfg.wrapup_ignore ?? []).some((p) => (p.endsWith("*") ? String(d.tool).startsWith(p.slice(0, -1)) : d.tool === p))) s.wcalls = (s.wcalls ?? 0) + 1;
+            else if (!ignoredTool(cfg.wrapup_ignore, d.tool)) s.wcalls = (s.wcalls ?? 0) + 1;
             if (s.wcalls >= cfg.wrapup_steps && (s.wrapups ?? 0) < cfg.wrapup_max_steers) await steer(d.sessionID, "wrapup", { n: s.wcalls });
+          }
+          // calls made inside a code-mode script belong to one call of the model (codemode is set on those)
+          if (rule.features.has("findings") && !d.codemode && !ignoredTool(cfg.findings_ignore, d.tool)) {
+            const s = S(d.sessionID);
+            s.fcalls = (s.fcalls ?? 0) + 1;
+            if (s.fcalls >= cfg.findings_steps) s.fdue = true;
           }
         } catch (err) { log({ type: "error", hook: "execute.after", error: String(err?.stack ?? err).slice(0, 600) }); }
       });
@@ -915,6 +969,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { ContentLoop, reasoningIsCircular, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
+plugin._internals = { ContentLoop, reasoningIsCircular, countFindings, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;

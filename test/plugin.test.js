@@ -259,11 +259,11 @@ async function calls(hooks, sid, tools) {
   }
 }
 
-test("wrapup is off by default: 60 tool calls on DeepSeek steer nothing", async () => {
+test("wrapup is off by default: 60 tool calls on DeepSeek bring no wrapup note", async () => {
   CFG({});
   const { hooks, steers } = await host({ w0: DS });
   await calls(hooks, "w0", Array(60).fill("read"));
-  assert.equal(steers.length, 0);
+  assert.equal(steers.filter((x) => /without giving an answer/.test(x.text)).length, 0);  // the findings reminder does come, see below
 });
 
 test("wrapup: one steer after 40 calls with no answer and no edit, with the count in the note; not again", async () => {
@@ -325,4 +325,126 @@ test("wrapup: never for hidden agents", async () => {
   await calls(hooks, "w4", Array(60).fill("read"));
   assert.equal(steers.length, 0);
   CFG({});
+});
+
+// -------------------------------------------------------------------------------------------------- findings (2026-12-24)
+const CALL = (name = "shell") => `data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "t1", type: "function", function: { name, arguments: "{}" } }] }, finish_reason: null }] })}\n\n`;
+let uniq = 0;  // distinct inputs, so the repeat guard stays quiet
+/** One step as opencode runs it: request, reply, tool calls. Returns the body that was sent. */
+async function step(hooks, sid, { text = "", tools = ["shell"], last = "tool", model = DS, agent = "build", offered = [{}] } = {}) {
+  await hooks["s:context"]({ sessionID: sid, model, agent, tools: {}, system: [], messages: [] });
+  const body = JSON.stringify({ model: model.id, tools: offered, messages: [{ role: "user", content: "go" }, { role: last, content: "out" }] });
+  const q = { sessionID: sid, kind: "primary", model, request: new Request("http://x/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer k" }, body }) };
+  await hooks["s:http.request"](q);
+  const sent = await q.request.text();
+  const d = { sessionID: sid, kind: "primary", model, response: new Response(R("I think so.") + (text ? C(text) : "") + (tools.length ? CALL() + F("tool_calls") : F("stop")) + DONE, { headers: { "content-type": "text/event-stream" } }) };
+  await hooks["s:http.response"](d); await d.response.text();
+  for (const tool of tools) {
+    const c = { tool, sessionID: sid, input: { u: uniq++ } };
+    await hooks["t:execute.before"](c); await hooks["t:execute.after"]({ ...c, status: "completed", result: { content: "r" } });
+  }
+  const j = JSON.parse(sent);
+  return { sent, body, headers: q.request.headers, note: /serving layer: you did not write down your findings/.test(j.messages.at(-1).content), messages: j.messages };
+}
+const many = async (n, hooks, sid, o) => { const r = []; for (let i = 0; i < n; i++) r.push((await step(hooks, sid, o)).note); return r; };
+
+test("findings: after 15 calls the next request carries the reminder; the session gets nothing", async () => {
+  CFG({});
+  const { hooks, steers } = await host();
+  assert.deepEqual(await many(15, hooks, "f1"), Array(15).fill(false));
+  const x = await step(hooks, "f1", { text: "FOUND: port 8081 is taken (seen in ss)" });
+  assert.equal(x.note, true);
+  assert.equal(x.messages.length, 3);
+  const t = x.messages[2];
+  assert.equal(t.role, "user");
+  assert.match(t.content, /^<system-reminder>\nNote from the serving layer/);
+  assert.match(t.content, /FOUND:, UNTESTED GUESS:, RULED OUT: or OPEN:/);
+  assert.ok(t.content.endsWith("</system-reminder>"));
+  assert.equal(x.headers.get("authorization"), "Bearer k");
+  assert.equal(x.headers.get("content-length"), null);  // the old length would be wrong
+  assert.equal(steers.length, 0);
+  assert.deepEqual(await many(14, hooks, "f1"), Array(14).fill(false));  // answered: the next 15 calls include that reply's own
+  assert.equal((await step(hooks, "f1")).note, true);
+});
+
+test("findings: an ignored reminder comes again, at most 4 requests in a row, then the count starts again", async () => {
+  CFG({});
+  const { hooks } = await host();
+  await many(15, hooks, "f2");
+  assert.deepEqual(await many(4, hooks, "f2"), [true, true, true, true]);
+  assert.deepEqual(await many(14, hooks, "f2"), Array(14).fill(false));
+  assert.equal((await step(hooks, "f2")).note, true);
+  CFG({ findings_tries: 1 });
+  const b = await host();
+  await many(15, b.hooks, "f3");
+  assert.deepEqual(await many(3, b.hooks, "f3"), [true, false, false]);
+  CFG({});
+});
+
+test("findings: other requests are sent byte for byte", async () => {
+  CFG({});
+  const { hooks } = await host();
+  for (let i = 0; i < 15; i++) { const x = await step(hooks, "f4"); assert.equal(x.sent, x.body); }
+});
+
+test("findings: only for DeepSeek, never for hidden agents or without tools", async () => {
+  CFG({});
+  const { hooks } = await host();
+  for (const [sid, o] of [["g1", { model: GLM }], ["g2", { model: { id: "qwen4-35b-a3b-swift", providerID: "desktop" } }], ["g3", { model: OTHER }], ["g4", { agent: "magic-context-historian" }], ["g5", { offered: [] }]])
+    assert.deepEqual(await many(20, hooks, sid, o), Array(20).fill(false), sid);
+});
+
+test("findings: a message from the user stays last; the reminder waits for the next step", async () => {
+  CFG({});
+  const { hooks } = await host();
+  await many(15, hooks, "f5");
+  assert.equal((await step(hooks, "f5", { last: "user" })).note, false);
+  assert.equal((await step(hooks, "f5")).note, true);
+});
+
+test("findings: housekeeping calls and calls inside a code-mode script do not count, parallel calls do", async () => {
+  CFG({});
+  const { hooks } = await host();
+  await many(14, hooks, "f6");
+  await many(5, hooks, "f6", { tools: ["ctx_reduce", "ctx_search"] });
+  for (let i = 0; i < 20; i++) await hooks["t:execute.after"]({ tool: "read", codemode: true, sessionID: "f6", input: { i }, status: "completed", result: { content: "x" } });
+  assert.equal((await step(hooks, "f6")).note, false);
+  assert.equal((await step(hooks, "f6", { text: "OPEN: why" })).note, true);
+  await many(4, hooks, "f6", { tools: ["shell", "read", "grep"] });
+  assert.equal((await step(hooks, "f6", { tools: ["shell", "read"] })).note, false);
+  assert.equal((await step(hooks, "f6")).note, true);
+});
+
+test("findings: findings written without a reminder and an answer restart the count; other text does not", async () => {
+  CFG({});
+  const { hooks } = await host();
+  await many(10, hooks, "f7");
+  await step(hooks, "f7", { text: "\u00a712\u00a7 RULED OUT: the firewall (by curl)" });
+  assert.deepEqual(await many(14, hooks, "f7"), Array(14).fill(false));
+  assert.equal((await step(hooks, "f7", { text: "The port was taken. It starts now.", tools: [] })).note, true);
+  assert.deepEqual(await many(14, hooks, "f7", { text: "Next I will look at the log." }), Array(14).fill(false));
+  await step(hooks, "f7");
+  assert.equal((await step(hooks, "f7")).note, true);
+});
+
+test("findings: a request that failed is not a try", async () => {
+  CFG({});
+  const { hooks } = await host();
+  await many(15, hooks, "f8");
+  const q = () => ({ sessionID: "f8", kind: "primary", request: new Request("http://x/", { method: "POST", body: JSON.stringify({ tools: [{}], messages: [{ role: "tool", content: "o" }] }) }) });
+  for (let i = 0; i < 6; i++) { const x = q(); await hooks["s:http.request"](x); assert.match(await x.request.text(), /serving layer/); await hooks["s:http.response"]({ sessionID: "f8", kind: "primary", model: DS, response: new Response("busy", { status: 503 }) }); }
+  assert.equal((await step(hooks, "f8")).note, true);
+});
+
+test("findings: which lines count, and what the log records", async () => {
+  const n = I.countFindings;
+  assert.equal(n("FOUND: a\n- LIKELY: b\n**RULED OUT:** c\n> OPEN: d\n\u00a75\u00a7 FOUND: e\nUNTESTED GUESS: f"), 6);
+  assert.equal(n("I found the cause. The port is open.\nOPENING the file\nfound: x\nWe FOUND: it"), 0);
+  CFG({});
+  const { hooks } = await host();
+  await many(16, hooks, "f9");
+  await step(hooks, "f9", { text: "FOUND: a (seen in b)\nLIKELY: c, not tested yet; next test: d" });
+  const dir = join(tmp, "log"), recs = readdirSync(dir).flatMap((f) => readFileSync(join(dir, f), "utf8").trim().split("\n")).map((l) => JSON.parse(l)).filter((x) => x.session === "f9");
+  assert.deepEqual(recs.filter((x) => x.mode === "findings").map((x) => [x.action, x.try, x.calls, x.lines]), [["ignored", 1, 15, 0], ["answered", 2, 16, 2]]);
+  assert.equal(recs.filter((x) => x.type === "turn").at(-1).findings, 2);
 });

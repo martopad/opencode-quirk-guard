@@ -37,6 +37,7 @@ A harness can fix these without touching the server.
 | `toolcall` | A tool-call delta without an id gets one. One without a name is dropped, and the model steered. |
 | `repeat` | The 3rd identical tool call with identical results is blocked with a note; later identical calls get a final note. |
 | `wrapup` | **Experimental, off by default** (add `"wrapup"` to a model's `features`; built for DeepSeek). After `wrapup_steps` (40) tool calls with no answer and no call to a file-writing tool (`wrapup_mutating`: write, edit, patch, apply_patch, multiedit), the model is steered once per task to report what it has found and say what it did not verify, or to carry on if the task still needs real work. The count restarts after an answer. Calls to `ctx_*` tools (magic-context housekeeping) do not count (`wrapup_ignore`, 0.2.2). Reason: in the 2026-11-30 review runs both arms named the planted bug after about 3 minutes and then made 71 and 99 more tool calls; one never reported. Live test 2026-12-01 (18 reviews, 6 per threshold at 25, 30, 40): mean wall 24 to 27 min against 59 min without it, all reported, the planted bug named in every case; thresholds 25 and 30 gained nothing over 40. Only tested on read-only reviews. |
+| `findings` | **Off unless listed** (on for the DeepSeek rule, 0.2.5). After `findings_steps` (15) tool calls with no finding in the visible text (a line that starts with `FOUND`, `UNTESTED GUESS`, `LIKELY`, `RULED OUT` or `OPEN`), a reminder to write them down is added to the end of the next request, and again to the ones after it until findings appear, at most `findings_tries` (4) requests in a row. A written finding or an answer restarts the count. Calls to `ctx_*` tools (`findings_ignore`) and calls made inside a code-mode script do not count. It is added in the `http.request` hook and never stored in the session. See the DeepSeek section. |
 | `rloop` | **Off unless listed** (on for the Qwen4 rule). A loop inside the *thinking*: the reasoning cycles through a few short lines ("OK.", "Let me execute.", "Running.") and never makes the call. **Agent steps only** (tools offered, no call yet): every 2,000 characters of reasoning, the last 40 prose lines are checked, and if fewer than half are unique the stream is cut and the model steered to make the call (a second steer in a row is shorter). The detector is the server-side guard's mode B early trigger (`detect.reasoning_is_circular`); a cut is made only when its steer can follow. See "Qwen4-35B-A3B". |
 | `log` | One JSONL record per primary turn and per intervention, in `~/.local/share/opencode-quirk-guard/`. |
 
@@ -48,7 +49,7 @@ reached) keeps `stop`, and opencode's continuation takes over: a loop that survi
 instead of ending quietly.
 
 **Steering** uses `session.synthetic(..., delivery: "steer")`, which continues the running session. It is never
-applied to magic-context's hidden helper agents (`skip_agents`).
+applied to magic-context's hidden helper agents (`skip_agents`). The `findings` reminder is not a steer.
 
 **Failing open:** every hook does. An internal error is logged, and the original passes through.
 
@@ -89,6 +90,43 @@ inside the leak, which the guard continued server-side and the plugin can only s
 
 `announce` (on for DeepSeek): a turn that ends with `stop`, no tool call and a short text (300 characters or fewer) whose last sentence looks forward ("Writing the doc now.", "Now I'll write the doc, then verify it.") is steered once or twice in a row (`announce_max_steers`, reset by the next tool call) with a note to make the call. Questions, offers to the user ("say the word and I'll ...") and waiting on a helper are not announcements. In DS41 doc-writing runs 5 of 10 ended this way. Replayed on 489 recorded endings (299 run finals, 190 guard captures): it fires on 6 and all 6 are genuine announce-and-stop endings; on the other 483 it does not fire. This is not the guard's mode A (a loop, which `loop` covers): the guard does not handle it either.
 
+`findings` (0.2.5, on for DeepSeek): DS41 keeps its conclusions in its thinking. In a long session on 2026-12-23 about 98%
+of its steps had no visible text, and it solved the same problem again after a context cut. The context plugin
+(magic-context) folds old messages into summaries made from the visible text and the tool calls only, which was 85% of the
+thinking lost over 118 cuts; the rest went to its trim of older thinking (`keep_reasoning_tokens`).
+
+Tested on 2026-12-24 with replays of one recorded request (92 steps, about 183K tokens, unless noted):
+
+| Where the instruction stands | DS41 replies that wrote findings |
+|---|---|
+| nowhere | 0 of 3 |
+| `AGENTS.md` (after 12, 25, 50 and 92 steps) | 0 of 24 |
+| the context plugin's own guidance | 0 of 6 |
+| long reminder as the last message, none before it (50 and 92 steps) | 9 of 12 |
+| the same, with three earlier reminders in the history | 3 of 8 |
+| the same again, right after an ignored one | 0 of 8 |
+| short reminder right after an ignored long one | 7 of 8 |
+| long and short reminders in turn, three earlier rounds in the history | 1 of 8 |
+| short reminder only, three earlier rounds in the history | 2 of 8 |
+| long reminder, earlier ones removed from the history | 6 of 8 |
+| short reminder, earlier ones removed from the history | 8 of 8 |
+| the same, asking to say that a guess is not tested yet | 6 of 6; as the first reminder 5 of 6 |
+| **the text in use**, with the label `UNTESTED GUESS` | 6 of 6; as the first reminder 2 of 4 |
+
+- **Why it is not a steer:** a steer stays in the history, and DS41 stops answering reminders it has seen before. The first
+  version used one, and it could also restart a session the user had just stopped.
+- **Tool call:** every reply that wrote findings also made its tool call, so none ended the run early. Forbidding tools for
+  that reply (`tool_choice: "none"`) also worked (4 of 4), but changes the start of the prompt: 153K tokens were read again.
+- **Summaries** (Qwen4 as the summary writer): written findings survived 9 of 9, and 0 of 3 when they were only in the
+  thinking. Doubt survives less well, and the label decides: in the longest level of the summary it was kept 0 of 6 with
+  "FOUND (unconfirmed)", 2 of 8 with "LIKELY" and 5 of 5 with "UNTESTED GUESS". The shorter levels keep it less often (3 of
+  5, 1 of 5), and the summary's fact list never did (0 of 18 over all wordings), so a guess can still end up as a "fact"
+  in the project memory. Asking DS41 to add "not tested yet" to its LIKELY lines did not work (2 of 9).
+- **Cost:** on the real history (6,231 calls, 51.5 h of steps) it would have come about 390 times. A reply with findings took
+  about 13 s longer than one without (median 30 s against 16 s), so 2 to 4% of the time. Once the reminder is gone again,
+  the next request re-reads about 2,300 tokens.
+- **Not measured:** whether DS41 keeps following it over hours of live work, and whether it solves problems faster.
+
 ## Qwen4-35B-A3B (llama.cpp)
 
 The `^qwen4` rule (family `qwen`, same token list: all 33 entries are tokens of the Qwen4 GGUF) turns on `escape`, `leak`,
@@ -124,7 +162,7 @@ mkdir -p ~/.config/opencode/plugins
 cp quirk-guard.js ~/.config/opencode/plugins/
 ```
 
-Restart opencode. Written for opencode v2 (tested on 2.4.1, 0.2.4 on 2.6.7); the plugin feature-checks the host API it uses.
+Restart opencode. Written for opencode v2 (tested on 2.4.1, 0.2.4 and 0.2.5 on 2.6.7); the plugin feature-checks the host API it uses.
 
 ## Config
 
