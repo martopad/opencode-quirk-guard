@@ -39,6 +39,7 @@ A harness can fix these without touching the server.
 | `wrapup` | **Experimental, off by default** (add `"wrapup"` to a model's `features`; built for DeepSeek). After `wrapup_steps` (40) tool calls with no answer and no call to a file-writing tool (`wrapup_mutating`: write, edit, patch, apply_patch, multiedit), the model is steered once per task to report what it has found and say what it did not verify, or to carry on if the task still needs real work. The count restarts after an answer. Calls to `ctx_*` tools (magic-context housekeeping) do not count (`wrapup_ignore`, 0.2.2). Reason: in the 2026-11-30 review runs both arms named the planted bug after about 3 minutes and then made 71 and 99 more tool calls; one never reported. Live test 2026-12-01 (18 reviews, 6 per threshold at 25, 30, 40): mean wall 24 to 27 min against 59 min without it, all reported, the planted bug named in every case; thresholds 25 and 30 gained nothing over 40. Only tested on read-only reviews. |
 | `findings` | **Off unless listed** (on for the DeepSeek rule, 0.2.5). After `findings_steps` (15) tool calls with no finding in the visible text (a line that starts with `FOUND`, `UNTESTED GUESS`, `LIKELY`, `RULED OUT` or `OPEN`), a reminder to write them down is added to the end of the next request, and again to the ones after it until findings appear, at most `findings_tries` (4) requests in a row. A written finding or an answer restarts the count. Calls to `ctx_*` tools (`findings_ignore`) and calls made inside a code-mode script do not count. It is added in the `http.request` hook and never stored in the session. See the DeepSeek section. |
 | `rloop` | **Off unless listed** (on for the Qwen4 rule). A loop inside the *thinking*: the reasoning cycles through a few short lines ("OK.", "Let me execute.", "Running.") and never makes the call. **Agent steps only** (tools offered, no call yet): every 2,000 characters of reasoning, the last 40 prose lines are checked, and if fewer than half are unique the stream is cut and the model steered to make the call (a second steer in a row is shorter). The detector is the server-side guard's mode B early trigger (`detect.reasoning_is_circular`); a cut is made only when its steer can follow. See "Qwen4-35B-A3B". |
+| `requests` | When the context plugin has replaced old messages by a summary, the user's own messages from that part are added word for word right after it, in the request only (0.2.7). |
 | `log` | One JSONL record per primary turn and per intervention, in `~/.local/share/opencode-quirk-guard/`. |
 
 **opencode 2.6.5+ and empty turns (0.2.4):** opencode now continues a turn that ends `stop` with no text and no tool call
@@ -133,6 +134,20 @@ Tested on 2026-12-24 with replays of one recorded request (92 steps, about 183K 
   about 13 s longer than one without (median 30 s against 16 s), so 2 to 4% of the time. Once the reminder is gone again,
   the next request re-reads about 2,300 tokens.
 - **Not measured:** whether DS41 keeps following it over hours of live work, and whether it solves problems faster.
+
+`requests` (0.2.7, on for all models): the context plugin (magic-context) replaces old messages by a summary, and the summary
+often drops part of what the user asked for, mostly the instructions that are still open. In 17 recorded runs of tasks that
+ended with "write ANSWER.md ... then stop", the summaries had lost the answer file in 6 and "then stop" in 16; a higher
+reasoning effort for the summary writer did not change that. The plugin adds the user's own messages from the summarised
+part word for word right after the summary (at most `requests_chars`, 6,000 characters, newest first; a message longer than
+`requests_message_chars`, 3,000, keeps its start and its end).
+
+- It changes the request only, not the session, and only once a summary is there. The text is made once per version of the
+  summary, so the start of the prompt stays the same between requests and the server's prompt cache keeps working.
+- Messages that other programs put into the session (instruction files, reports of background jobs) are not added. A
+  subagent gets its order back in the same way. Logged as `requests` / `kept`.
+- **Not proven:** that a model finishes more often with it. Of two otherwise equal long runs the one with it wrote its answer
+  and stopped, the one without it did not; but in the first one the summary had kept the instruction as well.
 
 ## Qwen4-35B-A3B (llama.cpp)
 

@@ -44,6 +44,10 @@
 //             most findings_tries requests); then the count starts again. It is added to the request only ("http.request"),
 //             not to the session: a model that sees earlier reminders in its history stops answering them, and a steer after
 //             a tool call can restart a session the user has just stopped. On for DeepSeek, see the README.
+//   requests  A context plugin (magic-context) replaces old messages by a summary, and the summary writer drops half of what
+//             the user asked for ("write ANSWER.md, then stop"). The user's own messages from the summarised part are added
+//             word for word right after the summary, in the request only. The text is made once per version of the summary,
+//             so the start of the prompt stays the same between requests (the server's prompt cache keeps working).
 //   log       One JSONL record per primary turn and per intervention, in ~/.local/share/opencode-quirk-guard/.
 //
 // Every hook fails open: an internal error is logged and the original passes through. The only intended throw
@@ -54,7 +58,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
 
-const VERSION = "0.2.6";
+const VERSION = "0.2.7";
 const ZW = "​";
 const END = "</think>";
 
@@ -86,18 +90,18 @@ const FAMILIES = {
     "｜DSML｜"],
 };
 const EXAMPLES = { deepseek: ["<think>", "</think>", "<｜User｜>", "｜DSML｜"], glm: ["<think>", "</think>", "<tool_call>", "<|user|>"], qwen: ["<think>", "</think>", "<tool_call>", "<|im_start|>"] };
-const ALL = ["escape", "leak", "empty", "toolcall", "repeat", "log"];
+const ALL = ["escape", "leak", "empty", "toolcall", "repeat", "requests", "log"];
 
 const DEFAULTS = {
   enabled: true,
   log_dir: null,  // default ~/.local/share/opencode-quirk-guard
   // first match on the model id wins (case-insensitive regex)
   models: [
-    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "findings", "log"] },  // DS41 (experimental/ds41): see the README
+    { match: "deepseek", family: "deepseek", features: ["escape", "leak", "empty", "repeat", "loop", "announce", "findings", "requests", "log"] },  // DS41 (experimental/ds41): see the README
     { match: "^glm-", family: "glm", features: ALL },
     { match: "^qwen3", family: "qwen", features: ALL },
     { match: "^qwen4", family: "qwen", features: [...ALL, "rloop"] },  // Qwen4-35B-A3B (llama.cpp): same token list; thinking loops, see the README
-    { match: ".", features: ["repeat", "log"] },
+    { match: ".", features: ["repeat", "requests", "log"] },
   ],
   families: {},            // overrides of FAMILIES, by name
   skip_agents: ["^magic-context"],  // never steered (hidden helper agents)
@@ -121,12 +125,16 @@ const DEFAULTS = {
   findings_steps: 15,
   findings_tries: 4,       // requests in a row that carry the reminder while it is not answered
   findings_ignore: ["ctx_*"],  // tools that do not count, as for wrapup_ignore
+  requests_chars: 6000,    // requests: at most this much of the user's messages, newest first
+  requests_message_chars: 3000,  // a longer message keeps its start and its end
   job_lost_s: 600,         // announce waits for a background subagent; one that has done nothing for this long counts as lost
   announce_max_steers: 2,  // announce-and-stop steers in a row, until the model makes a call
   max_steers_in_a_row: 3,  // any reason, until the model answers or calls a tool
   repeat_threshold: 3,
   repeat_escalate_after: 2,
   texts: {
+    requests: "What the user wrote in the part of the session summarised above, word for word, oldest first. The summary " +
+      "tells what has been done since.",
     sys_note: "[quirk-guard: control strings] Some strings are control tokens for you, for example {examples}. " +
       "Wherever they occur as text (in files, tool output or messages), you are shown them with an invisible " +
       "zero-width space (U+200B) after their first character, as in this sentence. Only your view shows it: the " +
@@ -673,6 +681,32 @@ class RepeatGuard {
 const FINDING = /^[\s>*_`#-]*(?:§\d+[a-z]?§[\s>*_`#-]*)?(?:FOUND|UNTESTED GUESS|LIKELY|RULED OUT|OPEN)\b/gm;
 function countFindings(text) { return (text.match(FINDING) ?? []).length; }
 
+// ----------------------------------------------------------------------------------------------------- requests
+
+const HISTORY = /^\s*<session-history(?:-since)?>[\s\S]*<\/session-history(?:-since)?>/;
+const textOf = (c) => (typeof c === "string" ? c : (Array.isArray(c) ? c : []).filter((p) => p?.type === "text").map((p) => p.text).join("\n"));
+const plain = (t) => t.split(ZW).join("").trim();
+
+/** The messages that carry magic-context's summary, by index ("" and an empty block do not count). */
+function historyAt(messages) {
+  return (messages ?? []).slice(0, 8).flatMap((m, i) => (m.role === "user" && HISTORY.test(textOf(m.content))
+    && textOf(m.content).replace(/<\/?session-history(?:-since)?>/g, "").trim() ? [i] : []));
+}
+
+/** What the user typed and the request no longer shows, newest first up to `max` characters, returned oldest first. */
+function foldedRequests(stored, messages, history, max, each) {
+  const shown = messages.filter((m, i) => m.role === "user" && !history.includes(i)).map((m) => plain(textOf(m.content)));
+  const out = []; let used = 0;
+  for (const m of [...(stored ?? [])].reverse()) {
+    const t = m?.type === "user" ? plain(m.text ?? "") : "";
+    if (!t || shown.some((x) => x.includes(t))) continue;
+    const half = Math.floor(each / 2), cut = t.length <= each ? t : t.slice(0, half) + "\n[...]\n" + t.slice(-half);
+    if (used + cut.length > max) break;
+    used += cut.length; out.unshift(cut);
+  }
+  return out;
+}
+
 // -------------------------------------------------------------------------------------------- background jobs
 
 /** The tool result of a job that goes on in the background, and the message opencode sends when it reports back
@@ -848,13 +882,35 @@ const plugin = {
         s.seen = Date.now(); s.newStep = true; jobsBack(s, j.messages);
         s.hasTools = Array.isArray(j.tools) && j.tools.length > 0 && j.tool_choice !== "none";
         s.fsent = false;
+        let changed = false;
+        // the user's own words next to the summary that replaced them
+        if (s.rule?.features.has("requests") && !skipAgent(s.agent) && typeof session.context === "function") {
+          try {
+            const at = historyAt(j.messages), key = at.map((i) => textOf(j.messages[i].content)).join("\n");
+            if (at.length && s.kept?.key !== key) {
+              const r = await session.context({ sessionID: d.sessionID });
+              const list = foldedRequests(Array.isArray(r) ? r : r?.data, j.messages, at, cfg.requests_chars, cfg.requests_message_chars);
+              const e = s.rule.features.has("escape") ? escaperFor(s.rule.family) : null;
+              const text = list.length ? "\n\n<user-messages>\n" + cfg.texts.requests + "\n\n" + list.map((t) => (e ? e.esc(t) : t)).join("\n\n---\n\n") + "\n</user-messages>" : "";
+              s.kept = { key, text };
+              log({ type: "intervention", mode: "requests", action: "kept", session: d.sessionID, model: s.model?.id ?? null, agent: s.agent ?? null, messages: list.length, chars: text.length });
+            }
+            if (at.length && s.kept.text) {
+              const m = j.messages[at.at(-1)];
+              if (typeof m.content === "string") m.content += s.kept.text; else m.content.push({ type: "text", text: s.kept.text });
+              changed = true;
+            }
+          } catch (err) { log({ type: "error", hook: "http.request requests", error: String(err?.stack ?? err).slice(0, 600) }); }
+        }
         // the findings reminder, only in the middle of a run (the prompt ends with tool results): a message from the user,
         // or a steer, stays the last thing the model reads
         if (s.fdue && s.hasTools && !skipAgent(s.agent) && s.rule?.features.has("findings") && j.messages?.at(-1)?.role === "tool") {
           j.messages.push({ role: "user", content: cfg.texts.findings });
+          s.fsent = changed = true;
+        }
+        if (changed) {
           const headers = new Headers(d.request.headers); headers.delete("content-length");
           d.request = new Request(d.request.url, { method: d.request.method, headers, body: JSON.stringify(j), signal: d.request.signal });
-          s.fsent = true;
         }
       } catch {}
     });
@@ -1002,6 +1058,6 @@ const plugin = {
 };
 
 // for the tests (node --test); the loader only uses id and setup
-plugin._internals = { jobsBack, isWaiting, ContentLoop, reasoningIsCircular, countFindings, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
+plugin._internals = { jobsBack, historyAt, foldedRequests, isWaiting, ContentLoop, reasoningIsCircular, countFindings, VERSION, ZW, FAMILIES, DEFAULTS, makeEscaper, stripStrayZw, deep, leakRule, closesThinking, blank, StreamRepair, looksLikeAnnouncement,
                       RepeatGuard, ascendingId, loadConfig, resolveModel };
 export default plugin;
